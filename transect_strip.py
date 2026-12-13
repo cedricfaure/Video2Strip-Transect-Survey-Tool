@@ -340,12 +340,45 @@ def find_marks(strip, line_x, ppm_guess, max_cand=80):
     cand.sort()
     ys = np.array([c[0] for c in cand], float)
     ss = np.array([c[1] for c in cand], float)
-    N = len(cand)
-    TAU, MISS, LAM = 3.0, 3.0, 12.5
+    # pass 1, strict: a reliable chain that tells the usual metre spacing
+    chain = _mark_chain(ys, ss, ppm_guess, 3.0, 3.0, 12.5, None)
+    if len(chain) >= 3:
+        u = np.array([c[1] for c in chain], float)
+        y_ = ys[[c[0] for c in chain]]
+        sp_ = np.diff(y_) / np.diff(u)
+        mid_ = (y_[1:] + y_[:-1]) / 2
+        sp_ = median_filter1d(sp_, 3)
+
+        def p_ref(y):  # usual spacing near row y (spacing drifts with height)
+            return float(np.interp(y, mid_, sp_))
+        # pass 2, lenient on spacing changes and missed marks, but held
+        # near the local spacing so dense dark spots cannot form a chain
+        # (only candidates of strength 3+, so a faint dark spot cannot stand
+        # in for a missed mark)
+        keep = np.where(ss >= 3.0)[0]
+        ch2 = _mark_chain(ys[keep], ss[keep], ppm_guess, 2.5, 1.5, 6.0, p_ref)
+        chain = [(int(keep[i]), un) for i, un in ch2]
+    return [(int(ys[i]), float(ss[i]), int(un)) for i, un in chain]
+
+
+def _mark_chain(ys, ss, ppm_guess, TAU, MISS, LAM, p_ref, LAM_REF=4.0):
+    """Best chain of candidate marks (dynamic programming).
+    TAU: strength a mark needs to be worth adding; MISS: cost of bridging a
+    missed mark; LAM: cost of a change of spacing between neighbours (log
+    ratio squared); p_ref/LAM_REF: optional pull towards a usual spacing.
+    Returns [(candidate index, metre index)]."""
+    N = len(ys)
     pmin, pmax = 0.3 * ppm_guess, 3.0 * ppm_guess
-    # state (i, j, n): last two marks i < j, n metres between them
-    best = {}
-    back = {}
+
+    def ref_cost(p, y):
+        if not p_ref:
+            return 0.0
+        r = p / p_ref(y)
+        if r < 0.5 or r > 2.0:
+            return np.inf
+        return LAM_REF * np.log(r) ** 2
+
+    best, back = {}, {}
     ending = [[] for _ in range(N)]  # states whose last mark is i
     for j in range(N):
         for i in range(j):
@@ -354,30 +387,32 @@ def find_marks(strip, line_x, ppm_guess, max_cand=80):
                 p = g / n
                 if p < pmin or p > pmax:
                     continue
-                v0 = ss[i] + ss[j] - 2 * TAU - MISS * (n - 1)
-                bv, bk = v0, None
-                for (h, i2, n2) in ending[i]:
-                    val = best[(h, i2, n2)]
+                rc = ref_cost(p, (ys[i] + ys[j]) / 2)
+                if not np.isfinite(rc):
+                    continue
+                bv = ss[i] + ss[j] - 2 * TAU - MISS * (n - 1) - rc
+                bk = None
+                for st in ending[i]:
+                    h, _, n2 = st
                     p2 = (ys[i] - ys[h]) / n2
-                    v1 = (val + ss[j] - TAU - MISS * (n - 1)
+                    v1 = (best[st] + ss[j] - TAU - MISS * (n - 1) - rc
                           - LAM * np.log(p / p2) ** 2)
                     if v1 > bv:
-                        bv, bk = v1, (h, i2, n2)
+                        bv, bk = v1, st
                 best[(i, j, n)] = bv
                 back[(i, j, n)] = bk
                 ending[j].append((i, j, n))
     if not best:
         return []
     key = max(best, key=best.get)
-    chain = []
+    states = []
     while key is not None:
-        chain.append(key)
+        states.append(key)
         key = back[key]
-    chain.reverse()
-    idx = [chain[0][0]] + [c[1] for c in chain]
-    ns = [0] + [c[2] for c in chain]
-    units = np.cumsum(ns)
-    return [(int(ys[i]), float(ss[i]), int(u)) for i, u in zip(idx, units)]
+    states.reverse()
+    idx = [states[0][0]] + [st[1] for st in states]
+    units = np.cumsum([0] + [st[2] for st in states])
+    return list(zip(idx, units.tolist()))
 
 
 def metres_from_marks(marks, L, spacing):
@@ -1161,6 +1196,11 @@ def run(args, log=print, progress=None):
                 log("  WARNING: uneven mark spacing (a mark may be missed or a "
                     "false one found); check the marks CSV and preview.")
             ctrl = metres_from_marks(marks, strip.shape[0], args.mark_spacing)
+            for side, extra in (("start", ys_m[0] / gaps[0]),
+                                ("end", (strip.shape[0] - ys_m[-1]) / gaps[-1])):
+                if extra > 1.3:
+                    log(f"  WARNING: no mark found in the {extra:.1f} m at the "
+                        f"{side}: the scale there is extrapolated")
             scale_note = f"scaled on black marks every {args.mark_spacing:g} m"
             results["marks"] = len(ys_m)
         else:
