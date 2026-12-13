@@ -169,6 +169,7 @@ be read or only the tape width was used.
 | `--step 2` | 2 | Use every 2nd frame. `1` = every frame (slower, a bit more precise). |
 | `--width 0.6` | 1.0 | Keep only the middle 60% across the line (narrower belt, less edge warping). |
 | `--ppm 1000` | 1000 | Pixels per metre of the scaled strip. |
+| `--max-width 1920` | 1920 | 4K frames are reduced to this width first (3 to 4 times faster, less memory). `0` = full resolution. |
 | `--k1 -0.03` | 0 | Extra lens straightening if straight edges still curve. Try small values. |
 | `--line-contrast 8` | 12 orange, 18 white | Lower it if the line is not found (murky water, red light lost at depth). |
 | `--no-line` | off | Videos without a line (straightening then uses image matching only, no scaling). |

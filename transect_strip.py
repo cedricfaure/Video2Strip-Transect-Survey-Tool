@@ -495,10 +495,17 @@ def resample_strip(strip, line_x, pos, met, ppm):
     half_w = int(max(line_x, strip.shape[1] - line_x) * ppm / local.min())
     out_w = 2 * half_w
     u = (np.arange(out_w, dtype=np.float32) - half_w) / ppm
-    mapx = (line_x + u[None, :] * local[:, None]).astype(np.float32)
-    mapy = np.repeat(src_rows[:, None], out_w, 1).astype(np.float32)
-    scaled = cv2.remap(strip, mapx, mapy, cv2.INTER_LINEAR,
-                       borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+    # remap in pieces: OpenCV cannot remap images longer than 32767 px
+    scaled = np.zeros((out_len, out_w, 3), np.uint8)
+    CH = 8000
+    for a in range(0, out_len, CH):
+        b = min(out_len, a + CH)
+        r0 = max(0, int(np.floor(src_rows[a:b].min())) - 2)
+        r1 = min(strip.shape[0], int(np.ceil(src_rows[a:b].max())) + 3)
+        mapx = (line_x + u[None, :] * local[a:b, None]).astype(np.float32)
+        mapy = np.repeat((src_rows[a:b] - r0)[:, None], out_w, 1).astype(np.float32)
+        scaled[a:b] = cv2.remap(strip[r0:r1], mapx, mapy, cv2.INTER_LINEAR,
+                                borderMode=cv2.BORDER_CONSTANT, borderValue=0)
     del mapx, mapy
     cols = np.where(scaled.max(axis=(0, 2)) > 0)[0]
     scaled = scaled[:, cols[0]:cols[-1] + 1]
@@ -612,6 +619,9 @@ def build_parser():
     g.add_argument("--width", type=float, default=1.0,
                    help="fraction of frame width kept across the line "
                         "(default 1.0 = full width)")
+    g.add_argument("--max-width", type=int, default=1920,
+                   help="reduce wider frames (e.g. 4K) to this width before "
+                        "processing; much faster (default 1920, 0 = full size)")
     g.add_argument("--k1", type=float, default=0.0,
                    help="radial lens correction, e.g. -0.05 (default 0 = off)")
     g = ap.add_argument_group("lighting")
@@ -659,6 +669,12 @@ def run(args, log=print, progress=None):
     f1 = nfr if args.end is None else min(nfr, int(args.end * fps))
     log(f"Video {W}x{H} @ {fps:.2f} fps, {nfr} frames; using {f0}-{f1} "
         f"every {args.step}")
+    fscale = 1.0
+    if args.max_width and W > args.max_width:
+        fscale = args.max_width / W
+        W, H = int(round(W * fscale)), int(round(H * fscale))
+        log(f"  frames reduced to {W}x{H} for processing (--max-width)")
+    Wp, Hp = W, H  # processing size before any 90 degree turn
 
     # dive info: fill date/time from the video file when empty
     meta = {k: getattr(args, k, "") or "" for k in
@@ -684,6 +700,8 @@ def run(args, log=print, progress=None):
             if not ok:
                 break
             if (idx - a) % step == 0:
+                if fscale != 1.0:
+                    fr = cv2.resize(fr, (Wp, Hp), interpolation=cv2.INTER_AREA)
                 if und is not None:
                     fr = cv2.remap(fr, und[0], und[1], cv2.INTER_LINEAR)
                 yield idx, fr
@@ -1014,6 +1032,7 @@ def run(args, log=print, progress=None):
             "line_type": line_kind, "scale": scale_note,
             "settings": {k: getattr(args, k) for k in
                          ("start", "end", "step", "band", "width", "k1", "ppm",
+                          "max_width",
                           "torch", "color", "tape_width", "tape_start",
                           "tape_end", "mark_spacing")},
             "results": {k: v for k, v in results.items() if k != "outputs"},
