@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+*_mosaic/
+*.MP4
+*.mp4
+*.MOV
+*.mov
+*.LRV
+*.THM
