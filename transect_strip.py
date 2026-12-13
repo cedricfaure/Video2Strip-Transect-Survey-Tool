@@ -544,6 +544,19 @@ def metres_from_tape(widths, tape_mm, L, ppm_guess, tape_start, tape_end, log,
 # ----------------------------------------------------------------------------
 # resample a raw strip to fixed px per metre
 # ----------------------------------------------------------------------------
+def save_jpg(path, img, log, quality=92):
+    """JPEG cannot store images over 65535 px: reduce if needed."""
+    big = max(img.shape[:2])
+    if big > 65000:
+        f = 65000 / big
+        img = cv2.resize(img, None, fx=f, fy=f, interpolation=cv2.INTER_AREA)
+        log(f"  {os.path.basename(path)} reduced to {f*100:.0f}% (JPEG size "
+            f"limit 65535 px)")
+    if not cv2.imwrite(path, img, [cv2.IMWRITE_JPEG_QUALITY, quality]):
+        log(f"  WARNING: could not write {path}")
+    return f if big > 65000 else 1.0
+
+
 def resample_strip(strip, line_x, pos, met, ppm):
     """Resample the vertical raw strip so 1 m = ppm px along and across the
     line. pos/met: monotone control points raw row -> metres.
@@ -554,6 +567,8 @@ def resample_strip(strip, line_x, pos, met, ppm):
     local = np.gradient(src_rows) * ppm  # raw px per metre for each out row
     med = np.median(local)
     local = np.clip(local, 0.3 * med, 3 * med)
+    # across the line, change the scale gradually (no width jumps at marks)
+    local = smooth(local, int(0.6 * ppm) | 1)
     half_w = int(max(line_x, strip.shape[1] - line_x) * ppm / local.min())
     out_w = 2 * half_w
     u = (np.arange(out_w, dtype=np.float32) - half_w) / ppm
@@ -943,17 +958,51 @@ def run(args, log=print, progress=None):
     log("Pass 3/3: building the strip ...")
     band_h = args.band * H
     keepw = args.width * W
+    # the cumulative scale can drift on long clips: keep it within reason
+    Smed = np.median(S[use])
+    Sc = np.clip(S, 0.6 * Smed, 1.6 * Smed)
+    if np.any(Sc[use] != S[use]):
+        log(f"  scale drift limited on {(Sc[use] != S[use]).sum()} frames")
+    S = Sc
     Smax = S[use].max()
     cw = int(np.ceil(keepw * Smax)) + 4
-    y_lo = Y[use].min() - H * Smax
-    y_hi = Y[use].max() + H * Smax
+    y_lo = Y[use].min() - H * Smax / 2 - 2
+    y_hi = Y[use].max() + H * Smax / 2 + 2
     ch = int(np.ceil(y_hi - y_lo)) + 4
-    if cw * ch > 400e6:
-        raise RuntimeError("Strip would be too large; use start/end times or "
-                           "a smaller width.")
     log(f"  raw strip size {cw} x {ch} px")
-    acc = np.zeros((ch, cw, 3), np.float32)
-    wsum = np.zeros((ch, cw), np.float32)
+    if cw * ch > 1.0e9:
+        raise RuntimeError(
+            f"Strip would be too large ({cw} x {ch} px, over 1 billion "
+            f"pixels, about {cw * ch * 3 / 1e9:.0f} GB of memory). Use "
+            f"--max-width 1920 (default) or smaller, a shorter start/end, or "
+            f"a smaller width.")
+    # finished rows go straight to the 8-bit strip; only a rolling window
+    # of rows is kept in floating point (much less memory)
+    strip = np.zeros((ch, cw, 3), np.uint8)
+    filled = np.zeros(ch, bool)
+    colmask = np.zeros(cw, bool)
+    B = int(H * Smax + band_h * Smax) + 8
+    acc = np.zeros((B, cw, 3), np.float32)
+    wsum = np.zeros((B, cw), np.float32)
+    base = [0]
+
+    def flush(upto):
+        """Write rows [base, upto) to the strip and slide the window."""
+        n = min(max(0, upto - base[0]), B, ch - base[0])
+        if n <= 0:
+            return
+        w = wsum[:n]
+        m = w > 1e-3
+        out_ = np.zeros((n, cw, 3), np.uint8)
+        out_[m] = np.clip(acc[:n][m] / w[m][:, None], 0, 255).astype(np.uint8)
+        strip[base[0]:base[0] + n] = out_
+        filled[base[0]:base[0] + n] = m.any(1)
+        colmask[m.any(0)] = True
+        acc[:B - n] = acc[n:]
+        acc[B - n:] = 0
+        wsum[:B - n] = wsum[n:]
+        wsum[B - n:] = 0
+        base[0] += n
     useset = set(use.tolist())
     sgn = -1.0 if flip else 1.0
     k = 0
@@ -994,27 +1043,35 @@ def run(args, log=print, progress=None):
         cols = np.arange(cw) - cw / 2
         wc = (np.abs(cols) <= keepw * s / 2).astype(np.float32)
         wgt = wr.astype(np.float32)[:, None] * wc[None, :] * valid
-        acc[r0:r1] += patch.astype(np.float32) * wgt[..., None]
-        wsum[r0:r1] += wgt
+        while r1 - base[0] > B:
+            before = base[0]
+            flush(min(r0, r1 - B))
+            if base[0] == before:
+                break
+        r1 = min(r1, base[0] + B)
+        patch, wgt = patch[:r1 - r0], wgt[:r1 - r0]
+        a0 = r0 - base[0]
+        if a0 < 0:  # should not happen (frames move forward); clip
+            patch, wgt, r0, a0 = patch[-a0:], wgt[-a0:], base[0], 0
+        acc[a0:a0 + (r1 - r0)] += patch.astype(np.float32) * wgt[..., None]
+        wsum[a0:a0 + (r1 - r0)] += wgt
         k += 1
         if k % 50 == 0:
             P(0.62 + 0.3 * k / n_ids)
         if k % max(1, n_ids // 10) == 0:
             log(f"  {k}/{n_ids} frames ({time.time() - t0:.0f} s)")
 
-    strip = np.zeros_like(acc, np.uint8)
-    m = wsum > 1e-3
-    strip[m] = np.clip(acc[m] / wsum[m][:, None], 0, 255).astype(np.uint8)
-    rr = np.where(m.any(1))[0]
-    cc = np.where(m.any(0))[0]
+    while base[0] < ch:
+        flush(base[0] + B)
+    rr = np.where(filled)[0]
+    cc = np.where(colmask)[0]
     strip = strip[rr[0]:rr[-1] + 1, cc[0]:cc[-1] + 1]
     line_x = int(cw / 2 - cc[0])
-    del acc, wsum
 
     results = {"line_type": line_kind, "outputs": {}}
     horiz = cv2.rotate(strip, cv2.ROTATE_90_COUNTERCLOCKWISE)
     p_raw = os.path.join(out, f"{name}_strip.jpg")
-    cv2.imwrite(p_raw, horiz, [cv2.IMWRITE_JPEG_QUALITY, 92])
+    save_jpg(p_raw, horiz, log)
     results["outputs"]["raw"] = p_raw
     log(f"Saved {p_raw}")
     P(0.93)
@@ -1089,7 +1146,7 @@ def run(args, log=print, progress=None):
         scaled, m0 = resample_strip(strip, line_x, pos, met, args.ppm)
         sh = cv2.rotate(scaled, cv2.ROTATE_90_COUNTERCLOCKWISE)
         p_sc = os.path.join(out, f"{name}_strip_scaled.jpg")
-        cv2.imwrite(p_sc, sh, [cv2.IMWRITE_JPEG_QUALITY, 92])
+        save_jpg(p_sc, sh, log)
         results["outputs"]["scaled"] = p_sc
         results["length_m"] = round(float(met[-1] - met[0]), 2)
         log(f"Saved {p_sc}  ({args.ppm} px per metre, "
@@ -1104,7 +1161,7 @@ def run(args, log=print, progress=None):
     if not args.no_labels:
         lab = add_header(labelled_src, lines, ppm_lab, m0_lab, m_sign)
         p_lab = os.path.join(out, f"{name}_strip_labelled.jpg")
-        cv2.imwrite(p_lab, lab, [cv2.IMWRITE_JPEG_QUALITY, 92])
+        save_jpg(p_lab, lab, log)
         results["outputs"]["labelled"] = p_lab
         log(f"Saved {p_lab}")
     # preview: small, always labelled
