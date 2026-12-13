@@ -115,6 +115,9 @@ class App(tk.Tk):
         cb = ttk.Combobox(f, width=6, values=["1", "2", "3", "4"], state="readonly",
                           textvariable=self._var("step", "2"))
         self._row(f, 6, "Use every Nth frame", cb, "1 = slowest")
+        ttk.Checkbutton(f, text="Sharp seams (fewer ghost copies of tall corals)",
+                        variable=self._var("sharp", False, tk.BooleanVar)).grid(
+            row=7, column=0, columnspan=3, sticky="w", padx=8)
 
         # --- dive info
         f = ttk.LabelFrame(root, text="4. Dive information (printed on the images)")
@@ -214,6 +217,8 @@ class App(tk.Tk):
             a.append("--torch")
         if self.v["color"].get():
             a.append("--color")
+        if self.v["sharp"].get():
+            a += ["--blend", "sharp"]
         for k in ("site", "transect", "depth", "date", "time", "surveyor", "notes"):
             if g(k):
                 a += [f"--{k}", g(k)]

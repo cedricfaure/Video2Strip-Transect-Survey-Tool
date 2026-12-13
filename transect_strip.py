@@ -179,10 +179,11 @@ def to3(M):
     return np.vstack([M, [0, 0, 1]])
 
 
-def register(prev, cur, orb, bf):
-    """Similarity transform mapping cur -> prev. Returns (M 2x3, n_inliers)."""
-    k1, d1 = orb.detectAndCompute(prev, None)
-    k2, d2 = orb.detectAndCompute(cur, None)
+def register(prev, cur, orb, bf, mask=None):
+    """Similarity transform mapping cur -> prev. Returns (M 2x3, n_inliers).
+    mask: only use features there (e.g. the central zone the strip uses)."""
+    k1, d1 = orb.detectAndCompute(prev, mask)
+    k2, d2 = orb.detectAndCompute(cur, mask)
     if d1 is None or d2 is None or len(k1) < 10 or len(k2) < 10:
         return None, 0
     matches = bf.match(d2, d1)
@@ -696,6 +697,14 @@ def build_parser():
     g.add_argument("--width", type=float, default=1.0,
                    help="fraction of frame width kept across the line "
                         "(default 1.0 = full width)")
+    g.add_argument("--match-zone", type=float, default=0.4,
+                   help="height of the central zone used to measure the "
+                        "motion, as a fraction of the frame (default 0.4; "
+                        "1 = whole frame)")
+    g.add_argument("--blend", choices=("feather", "sharp"), default="feather",
+                   help="feather = smooth blend of overlapping bands "
+                        "(default); sharp = each row from the nearest frame, "
+                        "fewer ghost copies over tall corals")
     g.add_argument("--max-width", type=int, default=1920,
                    help="reduce wider frames (e.g. 4K) to this width before "
                         "processing; much faster (default 1920, 0 = full size)")
@@ -896,6 +905,16 @@ def run(args, log=print, progress=None):
     bf = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=True)
     clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
     n_ids = len(ids)
+    # match features in the central zone the strip is built from: with
+    # tall corals (parallax) the motion there differs from the frame edges
+    zmask = np.zeros((hs, ws), np.uint8)
+    zh = int(hs * args.match_zone / 2)
+    zw = int(ws * min(1.0, args.width + 0.2) / 2)
+    zmask[hs // 2 - zh:hs // 2 + zh, ws // 2 - zw:ws // 2 + zw] = 255
+    Dx = np.zeros(n_ids)    # per-frame motion (full-res px) and log scale
+    Dy = np.zeros(n_ids)
+    LS = np.zeros(n_ids)
+    fb = np.zeros(n_ids, bool)
     S = np.ones(n_ids)      # cumulative scale (canvas px per rectified px)
     Y = np.zeros(n_ids)     # canvas row of frame centre
     X = np.zeros(n_ids)     # canvas sideways offset of frame centre
@@ -912,21 +931,24 @@ def run(args, log=print, progress=None):
         g = cv2.warpAffine(g, Rs, (ws, hs), borderMode=cv2.BORDER_REFLECT)
         g = clahe.apply(g)
         if prev is not None:
-            M, n = register(prev, g, orb, bf)
-            ok = M is not None and n >= 25
-            if ok:
-                s = np.hypot(M[0, 0], M[1, 0])
-                ok = 0.9 < s < 1.1
+            ok = False
+            for msk in ((zmask, None) if args.match_zone < 1 else (None,)):
+                M, n = register(prev, g, orb, bf, msk)
+                ok = M is not None and n >= 25
+                if ok:
+                    s = np.hypot(M[0, 0], M[1, 0])
+                    ok = 0.9 < s < 1.1
+                if ok:
+                    break
             if not ok:
                 (dx, dy), _ = cv2.phaseCorrelate(np.float32(g), np.float32(prev))
                 M = np.array([[1, 0, dx], [0, 1, dy]], float)
                 s = 1.0
                 bad += 1
+                fb[k] = True
             cxy = M @ np.array([ws / 2, hs / 2, 1])
             d = (cxy - np.array([ws / 2, hs / 2])) / SM
-            S[k] = S[k - 1] * s
-            Y[k] = Y[k - 1] + S[k - 1] * d[1]
-            X[k] = X[k - 1] + S[k - 1] * d[0]
+            Dx[k], Dy[k], LS[k] = d[0], d[1], np.log(s)
         prev = g
         k += 1
         if k % 50 == 0:
@@ -934,6 +956,24 @@ def run(args, log=print, progress=None):
         if k % max(1, n_ids // 10) == 0:
             log(f"  {k}/{n_ids} frames ({time.time() - t0:.0f} s)")
     log(f"  done ({bad} frames used fallback matching)")
+    # repair jumps: the motion between frames changes smoothly, so a step
+    # that is far from its neighbours (or a fallback) is replaced
+    win = 9
+    fixed = 0
+    for arr, floor in ((Dy, 2.0), (Dx, 2.0), (LS, 0.01)):
+        med = median_filter1d(arr, win)
+        dev = np.abs(arr - med)
+        mad = median_filter1d(dev, 31) * 1.4826 + 1e-9
+        badm = ((dev > np.maximum(4 * mad, floor)) | fb)
+        badm[0] = False
+        arr[badm] = med[badm]
+        fixed += int(badm.sum())
+    if fixed:
+        log(f"  {fixed} jumpy motion values smoothed")
+    for k in range(1, n_ids):
+        S[k] = S[k - 1] * np.exp(LS[k])
+        Y[k] = Y[k - 1] + S[k - 1] * Dy[k]
+        X[k] = X[k - 1] + S[k - 1] * Dx[k]
 
     if use_line:
         X[:] = 0
@@ -1005,6 +1045,8 @@ def run(args, log=print, progress=None):
         base[0] += n
     useset = set(use.tolist())
     sgn = -1.0 if flip else 1.0
+    adv = np.median(np.diff(Y[use])) if len(use) > 1 else 10.0
+    sharp_sigma = max(1.5, 0.6 * adv)
     k = 0
     for idx, fr in read_frames():
         if k >= n_ids:
@@ -1035,7 +1077,13 @@ def run(args, log=print, progress=None):
         valid = cv2.warpAffine(np.ones((H, W), np.uint8), Troi[:2],
                                (cw, r1 - r0), flags=cv2.INTER_NEAREST)
         rows = np.arange(r0, r1) - (Y[k] - y_lo)
-        wr = np.clip(1.0 - np.abs(rows) / max(half, 1), 0, 1)
+        if args.blend == "sharp":
+            # each row comes mostly from the nearest frame: no ghost copies
+            # when the alignment is not perfect, but seams can show
+            wr = np.exp(-0.5 * (rows / sharp_sigma) ** 2)
+            wr[np.abs(rows) > half] = 0
+        else:
+            wr = np.clip(1.0 - np.abs(rows) / max(half, 1), 0, 1)
         if first:
             wr[rows < 0] = np.maximum(wr[rows < 0], 1e-2)
         if last:
@@ -1177,7 +1225,7 @@ def run(args, log=print, progress=None):
             "line_type": line_kind, "scale": scale_note,
             "settings": {k: getattr(args, k) for k in
                          ("start", "end", "step", "band", "width", "k1", "ppm",
-                          "max_width",
+                          "max_width", "match_zone", "blend",
                           "torch", "color", "tape_width", "tape_start",
                           "tape_end", "mark_spacing")},
             "results": {k: v for k, v in results.items() if k != "outputs"},

@@ -174,6 +174,8 @@ be read or only the tape width was used.
 | `--step 2` | 2 | Use every 2nd frame. `1` = every frame (slower, a bit more precise). |
 | `--width 0.6` | 1.0 | Keep only the middle 60% across the line (narrower belt, less edge warping). |
 | `--ppm 1000` | 1000 | Pixels per metre of the scaled strip. |
+| `--blend sharp` | feather | Each row comes from the nearest frame instead of a smooth blend: fewer ghost (repeated) copies of tall corals, but seams can show. |
+| `--match-zone 0.4` | 0.4 | Part of the frame (centre, fraction of height) used to measure the motion. Smaller follows the strip's own content better over rough reef; `1` = whole frame. |
 | `--max-width 1920` | 1920 | 4K frames are reduced to this width first (3 to 4 times faster, less memory). `0` = full resolution. |
 | `--k1 -0.03` | 0 | Extra lens straightening if straight edges still curve. Try small values. |
 | `--line-contrast 8` | 12 orange, 18 white | Lower it if the line is not found (murky water, red light lost at depth). |
@@ -196,6 +198,23 @@ be read or only the tape width was used.
 - Swim slowly and steadily. Stops are fine; backing up is ignored.
 - Start and stop recording over the line, not during the descent.
 - A light line drifts: anchor both ends and add weights every 2 to 3 m.
+
+## Avoiding repeated or ghost copies of corals
+
+Objects that stand up from the bottom (coral heads, sponges, sea fans) move
+across the frame faster than the sand around them: this is parallax. The strip
+is aligned on the bottom, so these objects end up repeated, stretched or
+ghosted. The script reduces it (motion measured in the central zone only,
+jumps in the motion repaired, `--blend sharp`, `--width 0.6` to drop the frame
+edges where it is worst), but filming matters most:
+
+- **Swim higher.** Parallax grows with relief divided by camera height. At 1 m
+  above 40 cm corals it is severe; at 2 m it is half. 4K keeps enough detail.
+- **Swim slowly and steadily**, without stopping and restarting, and keep the
+  camera pointing straight down (no pitching forward or rolling).
+- **Use the GoPro Linear lens**, not Wide or SuperView, so the edges are less
+  stretched.
+- **Keep the line under the camera centre**: the strip is built from there.
 
 ## Known limits
 
