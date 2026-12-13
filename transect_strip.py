@@ -3,45 +3,49 @@
 transect_strip.py - turn a downward-facing GoPro transect video into one long
 strip mosaic ("video ribbon"), using the transect line as the guide.
 
+Works with two kinds of line:
+  * orange line (e.g. SMB reel line) with black tape marks every metre
+  * white measuring tape (e.g. a 30 m fibreglass survey tape)
+
 Method (automates the manual "central band" collage):
   1. Read every frame (or every Nth frame) of the video.
-  2. Optionally correct residual lens distortion.
-  3. Find the orange transect line in each frame and rotate/shift the frame so
-     the line is vertical and centred (removes heading and sideways drift).
+  2. Optional corrections: lens distortion, uneven torch lighting, colour cast.
+  3. Find the line in each frame and rotate/shift the frame so the line is
+     vertical and centred (removes heading and sideways drift).
   4. Register each frame to the previous one (feature matching + RANSAC) to get
      the along-line movement and the change of scale (height changes).
   5. Paste only a narrow central band of each frame onto the strip, blending
      neighbouring bands smoothly.
-  6. Find the black 1 m tape marks on the line and stretch each 1 m segment so
-     the marks are exactly 1 m apart, at a fixed number of pixels per metre.
-
-Outputs (in the output folder):
-  <name>_strip.jpg        the mosaic, horizontal, start of transect on the left
-  <name>_strip_scaled.jpg the mosaic resampled so marks are exactly 1 m apart
-                          (only when enough marks are found)
-  <name>_preview.jpg      small preview with metre ticks drawn
-  <name>_marks.csv        position of each detected mark
+  6. Scale the strip to a fixed number of pixels per metre:
+       orange line: stretch each segment between black marks to 1 m;
+       white tape:  use the apparent tape width as a ruler, optionally
+                    corrected with the tape readings at start and end.
+  7. Add a header with the dive information (site, depth, date...) and a
+     metre scale on labelled copies of the outputs.
 
 Usage:  python transect_strip.py VIDEO.mp4 [options]
         python transect_strip.py --help
+        python transect_gui.py          (simple window)
 """
 import argparse
 import csv
+import datetime as dt
+import json
 import os
+import struct
 import sys
 import time
 
 import cv2
 import numpy as np
 
+LINE_TYPES = ("auto", "orange", "white")
+DEFAULT_CONTRAST = {"orange": 12.0, "white": 18.0}
+
 
 # ----------------------------------------------------------------------------
 # helpers
 # ----------------------------------------------------------------------------
-def log(msg):
-    print(msg, flush=True)
-
-
 def make_undistort(w, h, k1):
     """Simple one-parameter radial correction (k1). 0 = off."""
     if abs(k1) < 1e-9:
@@ -53,13 +57,80 @@ def make_undistort(w, h, k1):
     return m1, m2
 
 
-def detect_line(img_small, min_contrast):
-    """Find the orange line. Returns (x_at_centre_row, angle_rad, quality)
-    in the coordinates of img_small, or None. angle = dx/dy slope as atan."""
-    h, w = img_small.shape[:2]
+def mp4_creation_time(path):
+    """Recording time stored in the MP4 header (mvhd box), or None.
+    GoPro cameras write their own clock time here."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            end = f.tell()
+            f.seek(0)
+
+            def boxes(stop):
+                while f.tell() + 8 <= stop:
+                    start = f.tell()
+                    size, kind = struct.unpack(">I4s", f.read(8))
+                    hdr = 8
+                    if size == 1:
+                        size = struct.unpack(">Q", f.read(8))[0]
+                        hdr = 16
+                    elif size == 0:
+                        size = stop - start
+                    if size < hdr:
+                        return
+                    yield kind, start, hdr, size
+                    f.seek(start + size)
+
+            for kind, start, hdr, size in boxes(end):
+                if kind != b"moov":
+                    continue
+                for k2, s2, h2, z2 in boxes(start + size):
+                    if k2 == b"mvhd":
+                        f.seek(s2 + h2)
+                        ver = f.read(4)[0]
+                        secs = (struct.unpack(">Q", f.read(8))[0] if ver == 1
+                                else struct.unpack(">I", f.read(4))[0])
+                        if secs == 0:
+                            return None
+                        return dt.datetime(1904, 1, 1) + dt.timedelta(seconds=secs)
+                return None
+    except (OSError, struct.error, IndexError, OverflowError):
+        return None
+    return None
+
+
+def video_local_time(path, utc_offset=None):
+    """Recording time of the video in local time. Recent GoPros store UTC in
+    the MP4 header; it is shifted by utc_offset hours, or by this computer's
+    time zone when utc_offset is None."""
+    ct = mp4_creation_time(path)
+    if ct is None:
+        return None
+    ct = ct.replace(tzinfo=dt.timezone.utc)
+    if utc_offset is None:
+        return ct.astimezone().replace(tzinfo=None)
+    return (ct + dt.timedelta(hours=utc_offset)).replace(tzinfo=None)
+
+
+def line_score(img_small, kind):
+    """Map where the line is bright. orange: local redness. white: local
+    lightness of low-colour pixels."""
     lab = cv2.cvtColor(img_small, cv2.COLOR_BGR2Lab).astype(np.float32)
-    a = lab[:, :, 1]
-    a = a - cv2.blur(a, (31, 31))  # local redness
+    if kind == "orange":
+        a = lab[:, :, 1]
+        return a - cv2.blur(a, (31, 31))
+    L = lab[:, :, 0]
+    chroma = np.hypot(lab[:, :, 1] - 128, lab[:, :, 2] - 128)
+    s = (L - cv2.blur(L, (61, 61))) - 0.7 * np.maximum(
+        0, chroma - cv2.blur(chroma, (61, 61)))
+    return cv2.blur(s, (5, 1))  # favour the middle of a wide tape
+
+
+def detect_line(img_small, kind, min_contrast):
+    """Find the line. Returns (x_at_centre_row, angle_rad, quality) in the
+    coordinates of img_small, or None. angle = atan(dx/dy)."""
+    h, w = img_small.shape[:2]
+    a = line_score(img_small, kind)
     ys = np.arange(2, h - 2, 3)
     xs = a[ys].argmax(1)
     vals = a[ys, xs]
@@ -67,26 +138,27 @@ def detect_line(img_small, min_contrast):
     ys, xs = ys[keep], xs[keep]
     if len(ys) < 20:
         return None
-    # RANSAC fit x = m*y + b
+    tol = max(3.0, 0.006 * w)
     rng = np.random.default_rng(0)
-    best = None
-    best_n = 0
+    best, best_n = None, 0
     for _ in range(150):
         i, j = rng.choice(len(ys), 2, replace=False)
         if ys[i] == ys[j]:
             continue
         m = (xs[j] - xs[i]) / (ys[j] - ys[i])
         b = xs[i] - m * ys[i]
-        n = np.sum(np.abs(xs - (m * ys + b)) < 3)
+        n = np.sum(np.abs(xs - (m * ys + b)) < tol)
         if n > best_n:
             best_n, best = n, (m, b)
     if best is None:
         return None
     m, b = best
-    inl = np.abs(xs - (m * ys + b)) < 3
+    inl = np.abs(xs - (m * ys + b)) < tol
     if inl.sum() < 20:
         return None
     m, b = np.polyfit(ys[inl], xs[inl], 1)
+    if abs(m) > 1.0:  # more than 45 degrees: not our line
+        return None
     cover = (ys[inl].max() - ys[inl].min()) / h
     if cover < 0.5:
         return None
@@ -98,7 +170,6 @@ def rect_matrix(xc, ang, w, h):
     vertical and moves the line to x = w/2."""
     cy = h / 2
     c, s = np.cos(ang), np.sin(ang)
-    # line direction (sin a, cos a) in (x, y) -> want (0, 1): rotate by +ang
     R = np.array([[c, -s], [s, c]])
     t = np.array([w / 2, cy]) - R @ np.array([xc, cy])
     return np.hstack([R, t[:, None]])
@@ -108,10 +179,11 @@ def to3(M):
     return np.vstack([M, [0, 0, 1]])
 
 
-def register(prev, cur, orb, bf):
-    """Similarity transform mapping cur -> prev. Returns (M 2x3, n_inliers)."""
-    k1, d1 = orb.detectAndCompute(prev, None)
-    k2, d2 = orb.detectAndCompute(cur, None)
+def register(prev, cur, orb, bf, mask=None):
+    """Similarity transform mapping cur -> prev. Returns (M 2x3, n_inliers).
+    mask: only use features there (e.g. the central zone the strip uses)."""
+    k1, d1 = orb.detectAndCompute(prev, mask)
+    k2, d2 = orb.detectAndCompute(cur, mask)
     if d1 is None or d2 is None or len(k1) < 10 or len(k2) < 10:
         return None, 0
     matches = bf.match(d2, d1)
@@ -136,6 +208,15 @@ def smooth(x, win):
     return np.convolve(xp, k, mode="same")[pad:pad + len(x)]
 
 
+def median_filter1d(x, win):
+    from numpy.lib.stride_tricks import sliding_window_view as swv
+    win = max(1, int(win) | 1)
+    if win == 1 or len(x) < win:
+        return x
+    p = win // 2
+    return np.median(swv(np.pad(x, p, mode="edge"), win), 1)
+
+
 def interp_nans(v):
     v = v.copy()
     bad = ~np.isfinite(v)
@@ -147,91 +228,518 @@ def interp_nans(v):
 
 
 # ----------------------------------------------------------------------------
-# tape marks
+# lighting and colour
 # ----------------------------------------------------------------------------
-def find_marks(strip, line_x, ppm_guess, half=8):
-    """Black tape marks on the line. strip is vertical (along-track = rows),
-    line at column line_x. A mark = the line gets darker AND loses its orange
-    colour. Returns a sorted list of (row, score)."""
-    col = strip[:, max(0, line_x - half):line_x + half + 1]
-    v = cv2.cvtColor(col, cv2.COLOR_BGR2HSV)[:, :, 2].astype(np.float32).min(1)
-    a = cv2.cvtColor(col, cv2.COLOR_BGR2Lab)[:, :, 1].astype(np.float32).max(1)
+class Corrector:
+    """Optional per-video corrections applied to every frame:
+    flat field (uneven torch / vignetting) and fixed colour gains."""
+
+    def __init__(self, field=None, gains=None):
+        self.field = field    # float32 HxWx1, mean 1
+        self.gains = gains    # float32 (3,) BGR
+
+    def __call__(self, fr):
+        if self.field is None and self.gains is None:
+            return fr
+        x = fr.astype(np.float32)
+        if self.field is not None:
+            x /= self.field
+        if self.gains is not None:
+            x *= self.gains
+        return np.clip(x, 0, 255).astype(np.uint8)
+
+
+def estimate_corrections(frames, flatfield, color, log):
+    """frames: list of sample frames (BGR uint8)."""
+    if not frames or not (flatfield or color):
+        return Corrector()
+    field = None
+    if flatfield:
+        acc = None
+        for fr in frames:
+            g = cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+            g = cv2.resize(g, (g.shape[1] // 8, g.shape[0] // 8),
+                           interpolation=cv2.INTER_AREA)
+            acc = g if acc is None else acc + g
+        acc /= len(frames)
+        acc = cv2.GaussianBlur(acc, (0, 0), acc.shape[1] / 10)
+        acc = np.maximum(acc / acc.mean(), 0.25)
+        h, w = frames[0].shape[:2]
+        field = cv2.resize(acc, (w, h), interpolation=cv2.INTER_LINEAR)[..., None]
+        log(f"  lighting correction: brightest/darkest area ratio "
+            f"{acc.max() / acc.min():.1f}")
+    gains = None
+    if color:
+        means = []
+        for fr in frames:
+            x = fr.astype(np.float32)
+            if field is not None:
+                x /= field
+            means.append(x.reshape(-1, 3).mean(0))
+        m = np.mean(means, 0)
+        gains = (m.mean() / np.maximum(m, 1)).astype(np.float32)
+        gains = np.clip(gains, 0.5, 3.0)  # do not blow up the red channel
+        log(f"  colour correction gains B,G,R = "
+            f"{', '.join(f'{g:.2f}' for g in gains)}")
+    return Corrector(field, gains)
+
+
+# ----------------------------------------------------------------------------
+# scale: black marks (orange line)
+# ----------------------------------------------------------------------------
+def mark_score(strip, line_x, ppm_guess):
+    """Score along the raw strip (rows) for a black mark ON the line.
+    Only the line's own pixels count, so dark rocks or shadows beside the
+    line are ignored: the line loses its orange colour and gets darker."""
+    half = int(max(8, 0.012 * ppm_guess))
+    x0 = max(0, line_x - half)
+    col = strip[:, x0:line_x + half + 1]
+    a = cv2.cvtColor(col, cv2.COLOR_BGR2Lab)[:, :, 1].astype(np.float32)
+    v = cv2.cvtColor(col, cv2.COLOR_BGR2HSV)[:, :, 2].astype(np.float32)
+    amax = a.max(1)
+    # where the line is, row by row (smoothed long enough to bridge a mark)
+    xc = median_filter1d(a.argmax(1).astype(float), int(0.15 * ppm_guess) | 1)
+    xc = np.clip(np.round(xc).astype(int), 1, a.shape[1] - 2)
+    rows = np.arange(len(xc))
+    vline = (v[rows, xc - 1] + v[rows, xc] + v[rows, xc + 1]) / 3
 
     def hp(x):
         k = int(ppm_guess * 0.25) | 1
         y = x - cv2.blur(x[:, None], (1, k))[:, 0]
         return y / (np.median(np.abs(y)) * 1.4826 + 1e-6)
 
-    score = -hp(v) - hp(a)
-    score = cv2.GaussianBlur(score[:, None], (1, 15), 0)[:, 0]
-    gap = int(0.45 * ppm_guess)
-    # all local maxima, strongest first, with a minimum gap
+    score = -hp(amax) - 0.5 * hp(vline)
+    k = max(5, int(0.02 * ppm_guess)) | 1
+    score = cv2.GaussianBlur(score[:, None], (1, k), 0)[:, 0]
+    edge = int(0.05 * ppm_guess) + k  # filters are unreliable at the ends
+    score[:edge] = 0
+    score[-edge:] = 0
+    return score
+
+
+def find_marks(strip, line_x, ppm_guess, max_cand=80):
+    """Black tape marks on the line. strip is vertical (along-track = rows),
+    line at column line_x. Picks the chain of candidate marks with the best
+    total strength whose spacing stays consistent (it may change slowly with
+    the camera height, and a mark may be missed).
+    Returns a sorted list of (row, score, metre_index)."""
+    score = mark_score(strip, line_x, ppm_guess)
+    sep = int(0.25 * ppm_guess)
     order = np.argsort(-score)
     cand = []
-    for y in order[:5000]:
-        if score[y] < 2:
+    taken = np.zeros(len(score), bool)
+    for y in order:
+        if score[y] < 2.5 or len(cand) >= max_cand:
             break
-        if all(abs(y - c) > gap for c, _ in cand):
-            cand.append((int(y), float(score[y])))
-    if not cand:
+        if taken[max(0, y - sep):y + sep + 1].any():
+            continue
+        taken[y] = True
+        cand.append((int(y), float(score[y])))
+    if len(cand) < 3:
+        return [(y, sc, i) for i, (y, sc) in enumerate(sorted(cand))]
+    cand.sort()
+    ys = np.array([c[0] for c in cand], float)
+    ss = np.array([c[1] for c in cand], float)
+    N = len(cand)
+    TAU, MISS, LAM = 3.0, 3.0, 12.5
+    pmin, pmax = 0.3 * ppm_guess, 3.0 * ppm_guess
+    # state (i, j, n): last two marks i < j, n metres between them
+    best = {}
+    back = {}
+    ending = [[] for _ in range(N)]  # states whose last mark is i
+    for j in range(N):
+        for i in range(j):
+            g = ys[j] - ys[i]
+            for n in (1, 2, 3):
+                p = g / n
+                if p < pmin or p > pmax:
+                    continue
+                v0 = ss[i] + ss[j] - 2 * TAU - MISS * (n - 1)
+                bv, bk = v0, None
+                for (h, i2, n2) in ending[i]:
+                    val = best[(h, i2, n2)]
+                    p2 = (ys[i] - ys[h]) / n2
+                    v1 = (val + ss[j] - TAU - MISS * (n - 1)
+                          - LAM * np.log(p / p2) ** 2)
+                    if v1 > bv:
+                        bv, bk = v1, (h, i2, n2)
+                best[(i, j, n)] = bv
+                back[(i, j, n)] = bk
+                ending[j].append((i, j, n))
+    if not best:
         return []
-    top = np.median(sorted([c[1] for c in cand], reverse=True)[:4])
-    thr = max(4.0, 0.45 * top)
-    marks = sorted([c for c in cand if c[1] >= thr])
-    # fill gaps of about 2x the usual spacing with the best weaker candidate
-    if len(marks) >= 3:
-        sp = np.median(np.diff([m[0] for m in marks]))
-        out = [marks[0]]
-        for m in marks[1:]:
-            g = m[0] - out[-1][0]
-            n = int(round(g / sp)) if g > 1.7 * sp else 1
-            for j in range(1, n):
-                exp = out[-1][0] + g * j / n
-                near = [c for c in cand if abs(c[0] - exp) < 0.2 * sp
-                        and c[1] >= 2.5]
-                if near:
-                    out.append(max(near, key=lambda c: c[1]))
-            out.append(m)
-        marks = sorted(out)
-    return marks
+    key = max(best, key=best.get)
+    chain = []
+    while key is not None:
+        chain.append(key)
+        key = back[key]
+    chain.reverse()
+    idx = [chain[0][0]] + [c[1] for c in chain]
+    ns = [0] + [c[2] for c in chain]
+    units = np.cumsum(ns)
+    return [(int(ys[i]), float(ss[i]), int(u)) for i, u in zip(idx, units)]
+
+
+def metres_from_marks(marks, L, spacing):
+    """Raw-strip row -> metres, piecewise linear through the marks.
+    Returns (pos, met) control points or None."""
+    if len(marks) < 3:
+        return None
+    ys_m = np.array([m[0] for m in marks], float)
+    un = np.array([m[2] for m in marks], float)
+    p0 = (ys_m[1] - ys_m[0]) / (un[1] - un[0])     # px per unit at the start
+    p1 = (ys_m[-1] - ys_m[-2]) / (un[-1] - un[-2])  # and at the end
+    pos = np.concatenate([[0.0], ys_m, [L - 1.0]])
+    met = np.concatenate([[un[0] - ys_m[0] / p0], un,
+                          [un[-1] + (L - 1 - ys_m[-1]) / p1]])
+    return pos, met * spacing
 
 
 # ----------------------------------------------------------------------------
-# main
+# scale: tape width (white tape)
 # ----------------------------------------------------------------------------
-def main():
+def tape_width_profile(strip, line_x, ppm_guess, tape_mm):
+    """Apparent width (px) of the white tape along the raw strip.
+    Returns array (rows,) with NaN where it could not be measured."""
+    exp_w = ppm_guess * tape_mm / 1000.0
+    half = int(max(12, 4 * exp_w))
+    x0, x1 = max(0, line_x - half), min(strip.shape[1], line_x + half + 1)
+    roi = strip[:, x0:x1]
+    lab = cv2.cvtColor(roi, cv2.COLOR_BGR2Lab).astype(np.float32)
+    L = lab[:, :, 0]
+    chroma = np.hypot(lab[:, :, 1] - 128, lab[:, :, 2] - 128)
+    s = L - 0.7 * chroma
+    # bridge the black graduations printed on the tape: max over a few rows
+    k = max(3, int(exp_w * 0.8)) | 1
+    s = cv2.dilate(s, np.ones((k, 1), np.uint8))
+    s = cv2.blur(s, (1, 3))
+    c = line_x - x0
+    widths = np.full(strip.shape[0], np.nan)
+    for r in range(strip.shape[0]):
+        p = s[r]
+        bg = np.median(np.concatenate([p[:max(3, c // 3)], p[-max(3, c // 3):]]))
+        pk = p[max(0, c - 3):c + 4].max()
+        if pk - bg < 12:
+            continue
+        thr = (pk + bg) / 2
+        if p[c] < thr:
+            jj = np.argmax(p[max(0, c - 3):c + 4])
+            cc = max(0, c - 3) + jj
+        else:
+            cc = c
+        lo = cc
+        while lo > 0 and p[lo - 1] >= thr:
+            lo -= 1
+        hi = cc
+        while hi < len(p) - 1 and p[hi + 1] >= thr:
+            hi += 1
+        if lo == 0 or hi == len(p) - 1:
+            continue  # merged with a bright background
+        # sub-pixel edges
+        fl = lo - 1 + (thr - p[lo - 1]) / max(p[lo] - p[lo - 1], 1e-6)
+        fh = hi + (p[hi] - thr) / max(p[hi] - p[hi + 1], 1e-6)
+        widths[r] = fh - fl
+    return widths
+
+
+def tape_tick_ppm(strip, line_x, ppm_width):
+    """Local px per metre from the 1 cm graduations printed on the tape.
+    ppm_width: rough px-per-metre per row (from the tape width).
+    Returns array (rows,) with NaN where the graduations are not clear."""
+    L = strip.shape[0]
+    med_ppm = float(np.nanmedian(ppm_width))
+    tw = med_ppm * 0.013
+    half = max(2, int(tw * 0.45))
+    g = cv2.cvtColor(strip[:, max(0, line_x - half):line_x + half + 1],
+                     cv2.COLOR_BGR2GRAY).astype(np.float32)
+    sig = np.percentile(g, 20, axis=1)  # dark graduations, wherever across
+    win = int(2 ** np.ceil(np.log2(max(64, 0.3 * med_ppm))))
+    hop = win // 4
+    out = np.full(L, np.nan)
+    centres, vals = [], []
+    hann = np.hanning(win)
+    nfft = win * 8
+    for a in range(0, L - win, hop):
+        seg = sig[a:a + win]
+        seg = seg - cv2.blur(seg[:, None], (1, max(3, int(med_ppm / 100 * 2.5)) | 1))[:, 0]
+        spec = np.abs(np.fft.rfft(seg * hann, nfft))
+        f = np.fft.rfftfreq(nfft)            # cycles per px
+        exp_period = np.nanmedian(ppm_width[a:a + win]) / 100.0   # px per cm
+        band = (f > 1 / (exp_period * 1.5)) & (f < 1 / (exp_period / 1.5))
+        if band.sum() < 3:
+            continue
+        idx = np.where(band)[0]
+        i = idx[np.argmax(spec[idx])]
+        ref = np.median(spec[(f > 0.02) & (f < 0.5)]) + 1e-6
+        if spec[i] / ref < 6 or i <= 0 or i >= len(spec) - 1:
+            continue
+        y0, y1, y2 = spec[i - 1], spec[i], spec[i + 1]
+        di = 0.5 * (y0 - y2) / (y0 - 2 * y1 + y2 + 1e-9)
+        period = 1.0 / (f[1] * (i + di))
+        centres.append(a + win / 2)
+        vals.append(period * 100.0)          # px per metre
+    if len(vals) < 3:
+        return out, 0.0
+    centres, vals = np.array(centres), np.array(vals)
+    vals = median_filter1d(vals, 5)
+    cover = len(vals) * hop / L
+    rows = np.arange(L)
+    inside = (rows >= centres[0]) & (rows <= centres[-1])
+    out[inside] = np.interp(rows[inside], centres, vals)
+    return out, min(1.0, cover)
+
+
+def metres_from_tape(widths, tape_mm, L, ppm_guess, tape_start, tape_end, log,
+                     strip=None, line_x=None):
+    """Raw-strip row -> metres for a white tape. Uses the 1 cm graduations
+    where they are readable, else the apparent tape width.
+    Returns (pos, met, info, origin, sign) or None."""
+    ok = np.isfinite(widths)
+    if ok.mean() < 0.3:
+        log(f"  tape width measured on only {ok.mean()*100:.0f}% of the strip")
+        return None
+    w = interp_nans(widths)
+    win = int(max(31, 0.3 * ppm_guess))
+    w = smooth(median_filter1d(w, win), win)
+    ppm_local = w / (tape_mm / 1000.0)            # raw px per metre per row
+    med = np.median(ppm_local)
+    ppm_local = np.clip(ppm_local, 0.5 * med, 2.0 * med)
+    met_w = np.concatenate([[0.0], np.cumsum(1.0 / ppm_local[:-1])])
+    info = {"tape_width_coverage": round(float(ok.mean()), 2),
+            "length_from_tape_width_m": round(float(met_w[-1]), 2)}
+    log(f"  tape width measured on {ok.mean()*100:.0f}% of the strip; "
+        f"length from tape width = {met_w[-1]:.2f} m")
+    if strip is not None:
+        tick, cover = tape_tick_ppm(strip, line_x, ppm_local)
+        info["graduation_coverage"] = round(float(cover), 2)
+        if cover >= 0.3:
+            good = np.isfinite(tick)
+            # outside the graduation-measured part: width scale, corrected
+            # by the median ratio between the two methods
+            ratio = np.median(tick[good] / ppm_local[good])
+            fused = np.where(good, tick, ppm_local * ratio)
+            ppm_local = smooth(fused, win)
+            log(f"  1 cm graduations read on {cover*100:.0f}% of the strip "
+                f"(tape width was off by {(1/ratio-1)*100:+.0f}%)")
+        else:
+            log("  1 cm graduations not readable: scale from tape width only "
+                "(less precise)")
+    met = np.concatenate([[0.0], np.cumsum(1.0 / ppm_local[:-1])])
+    info["length_scaled_m"] = round(float(met[-1]), 2)
+    if strip is not None and info.get("graduation_coverage", 0) >= 0.3:
+        log(f"  length from graduations = {met[-1]:.2f} m")
+    if tape_start is not None and tape_end is not None:
+        true_len = abs(tape_end - tape_start)
+        if true_len > 0:
+            f = true_len / met[-1]
+            log(f"  tape readings give {true_len:.2f} m: correction x{f:.3f}")
+            info["tape_reading_correction"] = round(float(f), 4)
+            met = met * f
+    origin = tape_start if tape_start is not None else 0.0
+    sign = -1.0 if (tape_start is not None and tape_end is not None
+                    and tape_end < tape_start) else 1.0
+    pos = np.arange(L, dtype=float)
+    return pos, met, info, origin, sign
+
+
+# ----------------------------------------------------------------------------
+# resample a raw strip to fixed px per metre
+# ----------------------------------------------------------------------------
+def save_jpg(path, img, log, quality=92):
+    """JPEG cannot store images over 65535 px: reduce if needed."""
+    big = max(img.shape[:2])
+    if big > 65000:
+        f = 65000 / big
+        img = cv2.resize(img, None, fx=f, fy=f, interpolation=cv2.INTER_AREA)
+        log(f"  {os.path.basename(path)} reduced to {f*100:.0f}% (JPEG size "
+            f"limit 65535 px)")
+    if not cv2.imwrite(path, img, [cv2.IMWRITE_JPEG_QUALITY, quality]):
+        log(f"  WARNING: could not write {path}")
+    return f if big > 65000 else 1.0
+
+
+def resample_strip(strip, line_x, pos, met, ppm):
+    """Resample the vertical raw strip so 1 m = ppm px along and across the
+    line. pos/met: monotone control points raw row -> metres.
+    Returns (scaled_vertical, metre_at_row0)."""
+    out_len = int((met[-1] - met[0]) * ppm)
+    m_out = met[0] + np.arange(out_len) / ppm
+    src_rows = np.interp(m_out, met, pos).astype(np.float32)
+    local = np.gradient(src_rows) * ppm  # raw px per metre for each out row
+    med = np.median(local)
+    local = np.clip(local, 0.3 * med, 3 * med)
+    # across the line, change the scale gradually (no width jumps at marks)
+    local = smooth(local, int(0.6 * ppm) | 1)
+    half_w = int(max(line_x, strip.shape[1] - line_x) * ppm / local.min())
+    out_w = 2 * half_w
+    u = (np.arange(out_w, dtype=np.float32) - half_w) / ppm
+    # remap in pieces: OpenCV cannot remap images longer than 32767 px
+    scaled = np.zeros((out_len, out_w, 3), np.uint8)
+    CH = 8000
+    for a in range(0, out_len, CH):
+        b = min(out_len, a + CH)
+        r0 = max(0, int(np.floor(src_rows[a:b].min())) - 2)
+        r1 = min(strip.shape[0], int(np.ceil(src_rows[a:b].max())) + 3)
+        mapx = (line_x + u[None, :] * local[a:b, None]).astype(np.float32)
+        mapy = np.repeat((src_rows[a:b] - r0)[:, None], out_w, 1).astype(np.float32)
+        scaled[a:b] = cv2.remap(strip[r0:r1], mapx, mapy, cv2.INTER_LINEAR,
+                                borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+    del mapx, mapy
+    cols = np.where(scaled.max(axis=(0, 2)) > 0)[0]
+    scaled = scaled[:, cols[0]:cols[-1] + 1]
+    return scaled, met[0]
+
+
+# ----------------------------------------------------------------------------
+# labels
+# ----------------------------------------------------------------------------
+def info_lines(meta, args, line_kind, scale_note):
+    parts = []
+    for key, label in (("site", "Site"), ("transect", "Transect"),
+                       ("depth", "Depth"), ("date", "Date"), ("time", "Time"),
+                       ("surveyor", "Surveyor")):
+        v = (meta.get(key) or "").strip()
+        if v:
+            if key == "depth" and v.replace(".", "", 1).isdigit():
+                v += " m"
+            parts.append(f"{label}: {v}")
+    line2 = [f"Line: {'orange line + 1 m marks' if line_kind == 'orange' else 'white tape'}",
+             scale_note]
+    if args.torch:
+        line2.append("torch")
+    notes = (meta.get("notes") or "").strip()
+    out = [" | ".join(parts) if parts else "", " | ".join(p for p in line2 if p)]
+    if notes:
+        out.append(notes)
+    return [x for x in out if x]
+
+
+def add_header(img, lines, ppm=None, m0=0.0, sign=1.0, max_text_h=None):
+    """Add a white header with text lines and, if ppm is given, a metre
+    ruler aligned with the image below. img is horizontal (along = x)."""
+    H, W = img.shape[:2]
+    th = int(np.clip(H * 0.045, 22, 70)) if max_text_h is None else max_text_h
+    fs = th / 30.0
+    thick = max(1, int(round(th / 14)))
+    ruler_h = int(th * 1.6) if ppm else 0
+    hh = int(th * 1.5 * len(lines) + th * 0.6) + ruler_h
+    head = np.full((hh, W, 3), 255, np.uint8)
+    y = int(th * 1.3)
+    for t in lines:
+        cv2.putText(head, t, (int(th * 0.5), y), cv2.FONT_HERSHEY_SIMPLEX, fs,
+                    (30, 43, 47), thick, cv2.LINE_AA)
+        y += int(th * 1.5)
+    if ppm:
+        base = hh - 4
+        cv2.line(head, (0, base), (W - 1, base), (30, 43, 47), thick)
+        # every metre a long tick + number; every 10 cm a short tick
+        mstart = np.ceil(m0 * 10) / 10 if sign > 0 else np.floor(m0 * 10) / 10
+        n = int(W / ppm * 10) + 2
+        for i in range(n):
+            mv = mstart + sign * i / 10
+            x = int(round((mv - m0) * sign * ppm))
+            if x < 0 or x >= W:
+                continue
+            whole = abs(mv - round(mv)) < 1e-6
+            L = int(ruler_h * (0.75 if whole else 0.3))
+            cv2.line(head, (x, base), (x, base - L), (30, 43, 47), thick)
+            if whole:
+                cv2.putText(head, f"{int(round(mv))} m", (x + 6, base - L + th),
+                            cv2.FONT_HERSHEY_SIMPLEX, fs * 0.9, (11, 122, 117),
+                            thick, cv2.LINE_AA)
+    return np.vstack([head, img])
+
+
+# ----------------------------------------------------------------------------
+# main processing
+# ----------------------------------------------------------------------------
+def build_parser():
     ap = argparse.ArgumentParser(
         description="Build a strip mosaic from a downward GoPro transect video.")
     ap.add_argument("video", help="input video (e.g. GX010252.MP4)")
     ap.add_argument("-o", "--out", default=None,
                     help="output folder (default: next to the video)")
-    ap.add_argument("--start", type=float, default=0,
-                    help="start time in seconds (default 0)")
-    ap.add_argument("--end", type=float, default=None,
-                    help="end time in seconds (default: end of video)")
-    ap.add_argument("--step", type=int, default=2,
-                    help="use every Nth frame (default 2; 1 = every frame)")
-    ap.add_argument("--band", type=float, default=0.12,
-                    help="height of the central band used from each frame, "
-                         "as a fraction of frame height (default 0.12)")
-    ap.add_argument("--width", type=float, default=1.0,
-                    help="fraction of frame width kept across the line "
-                         "(default 1.0 = full width)")
-    ap.add_argument("--k1", type=float, default=0.0,
-                    help="radial lens correction, e.g. -0.05 (default 0 = off)")
-    ap.add_argument("--ppm", type=int, default=1000,
-                    help="pixels per metre of the scaled strip (default 1000 = 1 mm per pixel)")
-    ap.add_argument("--line-contrast", type=float, default=12.0,
-                    help="sensitivity of orange line detection (lower = more "
-                         "sensitive, default 12)")
-    ap.add_argument("--no-line", action="store_true",
-                    help="do not use the line to straighten the strip")
-    ap.add_argument("--no-marks", action="store_true",
-                    help="skip the 1 m mark scaling")
-    args = ap.parse_args()
+    g = ap.add_argument_group("line and scale")
+    g.add_argument("--line", choices=LINE_TYPES, default="auto",
+                   help="orange = line with black 1 m marks; white = measuring "
+                        "tape; auto = detect (default)")
+    g.add_argument("--mark-spacing", type=float, default=1.0,
+                   help="distance between black marks on the orange line, m "
+                        "(default 1)")
+    g.add_argument("--tape-width", type=float, default=13.0,
+                   help="width of the white tape in mm (default 13). Measure "
+                        "yours: the scale depends on it")
+    g.add_argument("--tape-start", type=float, default=None,
+                   help="tape reading (m) at the start of the strip, optional")
+    g.add_argument("--tape-end", type=float, default=None,
+                   help="tape reading (m) at the end of the strip, optional; "
+                        "with --tape-start it fixes the total length")
+    g.add_argument("--line-contrast", type=float, default=None,
+                   help="line detection sensitivity (lower = more sensitive; "
+                        "default 12 orange, 18 white)")
+    g.add_argument("--no-line", action="store_true",
+                   help="do not use a line to straighten the strip")
+    g.add_argument("--no-scale", "--no-marks", dest="no_scale",
+                   action="store_true", help="skip the metre scaling")
+    g.add_argument("--ppm", type=int, default=1000,
+                   help="pixels per metre of the scaled strip "
+                        "(default 1000 = 1 mm per pixel)")
+    g = ap.add_argument_group("frames")
+    g.add_argument("--start", type=float, default=0,
+                   help="start time in seconds (default 0)")
+    g.add_argument("--end", type=float, default=None,
+                   help="end time in seconds (default: end of video)")
+    g.add_argument("--step", type=int, default=2,
+                   help="use every Nth frame (default 2; 1 = every frame)")
+    g.add_argument("--band", type=float, default=0.12,
+                   help="height of the central band used from each frame, "
+                        "as a fraction of frame height (default 0.12)")
+    g.add_argument("--width", type=float, default=1.0,
+                   help="fraction of frame width kept across the line "
+                        "(default 1.0 = full width)")
+    g.add_argument("--match-zone", type=float, default=0.4,
+                   help="height of the central zone used to measure the "
+                        "motion, as a fraction of the frame (default 0.4; "
+                        "1 = whole frame)")
+    g.add_argument("--blend", choices=("feather", "sharp"), default="sharp",
+                   help="sharp = each row mostly from the nearest frame, "
+                        "fewer ghost copies over tall corals (default); "
+                        "feather = smooth blend of overlapping bands")
+    g.add_argument("--max-width", type=int, default=1920,
+                   help="reduce wider frames (e.g. 4K) to this width before "
+                        "processing; much faster (default 1920, 0 = full size)")
+    g.add_argument("--k1", type=float, default=0.0,
+                   help="radial lens correction, e.g. -0.05 (default 0 = off)")
+    g = ap.add_argument_group("lighting")
+    g.add_argument("--torch", action="store_true",
+                   help="even out uneven torch lighting / dark corners")
+    g.add_argument("--color", action="store_true",
+                   help="remove the blue/green colour cast (simple grey-world)")
+    g = ap.add_argument_group("dive information (printed on the images)")
+    for k, h in (("site", "dive site"), ("transect", "transect name or number"),
+                 ("depth", "depth in metres"), ("date", "date, e.g. 2026-12-13 "
+                 "(default: from the video file)"),
+                 ("time", "time, e.g. 09:40 (default: from the video file)"),
+                 ("surveyor", "surveyor name(s)"), ("notes", "free text")):
+        g.add_argument(f"--{k}", default="", help=h)
+    g.add_argument("--utc-offset", type=float, default=None,
+                   help="hours to add to the video's UTC recording time "
+                        "(e.g. 8 for Bali). Default: this computer's time zone")
+    g.add_argument("--no-labels", action="store_true",
+                   help="do not write labelled copies")
+    return ap
+
+
+def run(args, log=print, progress=None):
+    """Run the whole pipeline. args: namespace from build_parser().
+    log: function(str). progress: optional function(fraction 0..1).
+    Returns dict with output paths and info."""
+    def P(x):
+        if progress:
+            progress(min(1.0, max(0.0, x)))
 
     if not os.path.isfile(args.video):
-        sys.exit(f"Video not found: {args.video}")
+        raise RuntimeError(f"Video not found: {args.video}")
     name = os.path.splitext(os.path.basename(args.video))[0]
     out = args.out or os.path.join(os.path.dirname(os.path.abspath(args.video)),
                                    name + "_mosaic")
@@ -239,42 +747,126 @@ def main():
 
     cap = cv2.VideoCapture(args.video)
     if not cap.isOpened():
-        sys.exit("Could not open the video (codec not supported?).")
+        raise RuntimeError("Could not open the video (codec not supported?). "
+                           "See the README for converting GoPro HEVC to H.264.")
     fps = cap.get(cv2.CAP_PROP_FPS) or 30
     nfr = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     W = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     H = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    cap.release()
     f0 = int(args.start * fps)
     f1 = nfr if args.end is None else min(nfr, int(args.end * fps))
     log(f"Video {W}x{H} @ {fps:.2f} fps, {nfr} frames; using {f0}-{f1} "
         f"every {args.step}")
+    fscale = 1.0
+    if args.max_width and W > args.max_width:
+        fscale = args.max_width / W
+        W, H = int(round(W * fscale)), int(round(H * fscale))
+        log(f"  frames reduced to {W}x{H} for processing (--max-width)")
+    Wp, Hp = W, H  # processing size before any 90 degree turn
+
+    # dive info: fill date/time from the video file when empty
+    meta = {k: getattr(args, k, "") or "" for k in
+            ("site", "transect", "depth", "date", "time", "surveyor", "notes")}
+    ct = video_local_time(args.video, args.utc_offset)
+    if ct is not None:
+        ct = ct + dt.timedelta(seconds=args.start)
+        if not meta["date"]:
+            meta["date"] = ct.strftime("%Y-%m-%d")
+        if not meta["time"]:
+            meta["time"] = ct.strftime("%H:%M")
 
     und = make_undistort(W, H, args.k1)
-    SM = 0.5  # analysis scale
-    ws, hs = int(W * SM), int(H * SM)
+    corr = Corrector()
+    rot = [False]  # rotate frames 90 deg (line across the frame)
 
-    def read_frames():
+    def raw_frames(step=args.step, a=f0, b=f1):
         cap = cv2.VideoCapture(args.video)
-        cap.set(cv2.CAP_PROP_POS_FRAMES, f0)
-        idx = f0
-        while idx < f1:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, a)
+        idx = a
+        while idx < b:
+            if (idx - a) % step != 0:
+                # skipped frame: grab only (no colour conversion, faster)
+                if not cap.grab():
+                    break
+                idx += 1
+                continue
             ok, fr = cap.read()
             if not ok:
                 break
-            if (idx - f0) % args.step == 0:
-                if und is not None:
-                    fr = cv2.remap(fr, und[0], und[1], cv2.INTER_LINEAR)
-                yield idx, fr
+            if fscale != 1.0:
+                fr = cv2.resize(fr, (Wp, Hp), interpolation=cv2.INTER_AREA)
+            if und is not None:
+                fr = cv2.remap(fr, und[0], und[1], cv2.INTER_LINEAR)
+            yield idx, fr
             idx += 1
         cap.release()
 
-    # ---------------- pass 1a: line detection ----------------
+    def read_frames():
+        for idx, fr in raw_frames():
+            fr = corr(fr)
+            if rot[0]:
+                fr = cv2.rotate(fr, cv2.ROTATE_90_CLOCKWISE)
+            yield idx, fr
+
     t0 = time.time()
+    # ---------------- pass 0: sample frames ----------------
+    nsamp = 24
+    sstep = max(1, (f1 - f0) // nsamp)
+    log("Reading sample frames ...")
+    samples = []
+    for j in range(nsamp):
+        a_ = f0 + j * sstep
+        if a_ >= f1:
+            break
+        for _, fr in raw_frames(step=1, a=a_, b=a_ + 1):
+            samples.append(fr)
+    if len(samples) < 3:
+        raise RuntimeError("Could not read frames from the video. If it is a "
+                           "GoPro HEVC (H.265) file, see the README for "
+                           "converting it to H.264.")
+    corr = estimate_corrections(samples, args.torch, args.color, log)
+    samples = [corr(s) for s in samples]
+
+    # choose line type and frame orientation on the samples
+    SM = 0.5
+    line_kind = args.line
+    if not args.no_line:
+        kinds = ["orange", "white"] if line_kind == "auto" else [line_kind]
+        best = (-1, None, False)
+        for kd in kinds:
+            thr = args.line_contrast or DEFAULT_CONTRAST[kd]
+            for r in (False, True):
+                n = 0
+                for s in samples:
+                    im = cv2.rotate(s, cv2.ROTATE_90_CLOCKWISE) if r else s
+                    im = cv2.resize(im, None, fx=SM, fy=SM,
+                                    interpolation=cv2.INTER_AREA)
+                    res = detect_line(im, kd, thr)
+                    if res is not None:
+                        n += res[2]
+                if n > best[0] + 1e-9:
+                    best = (n, kd, r)
+        score, line_kind, rot[0] = best
+        log(f"  line type: {line_kind}"
+            f"{' (auto-detected)' if args.line == 'auto' else ''}; "
+            f"line seen in sample frames: {score / len(samples) * 100:.0f}%"
+            f"{'; frames turned 90 deg' if rot[0] else ''}")
+    else:
+        line_kind = "orange" if line_kind == "auto" else line_kind
+    thr_line = args.line_contrast or DEFAULT_CONTRAST[line_kind]
+    if rot[0]:
+        W, H = H, W
+    ws, hs = int(W * SM), int(H * SM)
+    nuse = max(1, (f1 - f0 + args.step - 1) // args.step)
+    P(0.02)
+
+    # ---------------- pass 1: line detection ----------------
     log("Pass 1/3: finding the line in each frame ...")
     ids, xcs, angs = [], [], []
     for idx, fr in read_frames():
         small = cv2.resize(fr, (ws, hs), interpolation=cv2.INTER_AREA)
-        r = None if args.no_line else detect_line(small, args.line_contrast)
+        r = None if args.no_line else detect_line(small, line_kind, thr_line)
         ids.append(idx)
         if r is None:
             xcs.append(np.nan)
@@ -282,139 +874,198 @@ def main():
         else:
             xcs.append(r[0] / SM)
             angs.append(r[1])
+        if len(ids) % 50 == 0:
+            P(0.02 + 0.25 * len(ids) / nuse)
+        if len(ids) % max(1, nuse // 10) == 0:
+            log(f"  {len(ids)}/{nuse} frames ({time.time() - t0:.0f} s)")
     if len(ids) < 10:
-        sys.exit("Could not read frames from the video. If it is a GoPro HEVC "
-                 "(H.265) file, see the README for converting it to H.264.")
+        raise RuntimeError("Too few frames read from the video.")
     ids = np.array(ids)
     xcs = np.array(xcs, float)
     angs = np.array(angs, float)
     found = np.isfinite(xcs).mean() if len(xcs) else 0
     log(f"  line found in {found*100:.0f}% of {len(ids)} frames")
-    if args.no_line or found < 0.2:
+    use_line = not args.no_line and found >= 0.2
+    if not use_line:
         if not args.no_line:
-            log("  line rarely found: straightening disabled")
+            log("  line rarely found: straightening and scaling disabled "
+                "(try --line-contrast lower, or check the line type)")
         xcs[:] = W / 2
         angs[:] = 0
     else:
         xcs = interp_nans(xcs)
         angs = interp_nans(angs)
-        # robust smoothing (median then mean)
         win = max(3, int(round(0.5 * fps / args.step)) | 1)
-        from numpy.lib.stride_tricks import sliding_window_view as swv
-        p = win // 2
-        xcs = np.median(swv(np.pad(xcs, p, mode="edge"), win), 1)
-        angs = np.median(swv(np.pad(angs, p, mode="edge"), win), 1)
-        xcs = smooth(xcs, win)
-        angs = smooth(angs, win)
+        xcs = smooth(median_filter1d(xcs, win), win)
+        angs = smooth(median_filter1d(angs, win), win)
 
-    # ---------------- pass 1b: registration ----------------
+    # ---------------- pass 2: registration ----------------
     log("Pass 2/3: registering consecutive frames ...")
     orb = cv2.ORB_create(nfeatures=3000, fastThreshold=10)
     bf = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=True)
     clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
-    S = np.ones(len(ids))      # cumulative scale (canvas px per rectified px)
-    Y = np.zeros(len(ids))     # canvas row of frame centre
-    X = np.zeros(len(ids))     # canvas sideways offset of frame centre
-    ninl = np.zeros(len(ids), int)
+    n_ids = len(ids)
+    # match features in the central zone the strip is built from: with
+    # tall corals (parallax) the motion there differs from the frame edges
+    zmask = np.zeros((hs, ws), np.uint8)
+    zh = int(hs * args.match_zone / 2)
+    zw = int(ws * min(1.0, args.width + 0.2) / 2)
+    zmask[hs // 2 - zh:hs // 2 + zh, ws // 2 - zw:ws // 2 + zw] = 255
+    Dx = np.zeros(n_ids)    # per-frame motion (full-res px) and log scale
+    Dy = np.zeros(n_ids)
+    LS = np.zeros(n_ids)
+    fb = np.zeros(n_ids, bool)
+    S = np.ones(n_ids)      # cumulative scale (canvas px per rectified px)
+    Y = np.zeros(n_ids)     # canvas row of frame centre
+    X = np.zeros(n_ids)     # canvas sideways offset of frame centre
     prev = None
     k = 0
     bad = 0
     for idx, fr in read_frames():
-        Rm = rect_matrix(xcs[k], angs[k], W, H)
-        Rs = Rm.copy()
+        if k >= n_ids:
+            break
+        Rs = rect_matrix(xcs[k], angs[k], W, H)
         Rs[:, 2] *= SM
         small = cv2.resize(fr, (ws, hs), interpolation=cv2.INTER_AREA)
         g = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
         g = cv2.warpAffine(g, Rs, (ws, hs), borderMode=cv2.BORDER_REFLECT)
         g = clahe.apply(g)
         if prev is not None:
-            M, n = register(prev, g, orb, bf)
-            ok = M is not None and n >= 25
-            if ok:
-                s = np.hypot(M[0, 0], M[1, 0])
-                ok = 0.9 < s < 1.1
+            ok = False
+            for msk in ((zmask, None) if args.match_zone < 1 else (None,)):
+                M, n = register(prev, g, orb, bf, msk)
+                ok = M is not None and n >= 25
+                if ok:
+                    s = np.hypot(M[0, 0], M[1, 0])
+                    ok = 0.9 < s < 1.1
+                if ok:
+                    break
             if not ok:
-                # fallback: phase correlation (pure translation)
-                (dx, dy), resp = cv2.phaseCorrelate(np.float32(g), np.float32(prev))
+                (dx, dy), _ = cv2.phaseCorrelate(np.float32(g), np.float32(prev))
                 M = np.array([[1, 0, dx], [0, 1, dy]], float)
                 s = 1.0
                 bad += 1
-            ninl[k] = n
-            # centre of cur in prev's rectified (small) coords
+                fb[k] = True
             cxy = M @ np.array([ws / 2, hs / 2, 1])
-            d = (cxy - np.array([ws / 2, hs / 2])) / SM  # full-res px
-            S[k] = S[k - 1] * s
-            Y[k] = Y[k - 1] + S[k - 1] * d[1]
-            X[k] = X[k - 1] + S[k - 1] * d[0]
+            d = (cxy - np.array([ws / 2, hs / 2])) / SM
+            Dx[k], Dy[k], LS[k] = d[0], d[1], np.log(s)
         prev = g
         k += 1
-        if k % 200 == 0:
-            log(f"  {k}/{len(ids)} frames")
+        if k % 50 == 0:
+            P(0.27 + 0.35 * k / n_ids)
+        if k % max(1, n_ids // 10) == 0:
+            log(f"  {k}/{n_ids} frames ({time.time() - t0:.0f} s)")
     log(f"  done ({bad} frames used fallback matching)")
+    # repair jumps: the motion between frames changes smoothly, so a step
+    # that is far from its neighbours (or a fallback) is replaced
+    win = 9
+    fixed = 0
+    for arr, floor in ((Dy, 2.0), (Dx, 2.0), (LS, 0.01)):
+        med = median_filter1d(arr, win)
+        dev = np.abs(arr - med)
+        mad = median_filter1d(dev, 31) * 1.4826 + 1e-9
+        badm = ((dev > np.maximum(4 * mad, floor)) | fb)
+        badm[0] = False
+        arr[badm] = med[badm]
+        fixed += int(badm.sum())
+    if fixed:
+        log(f"  {fixed} jumpy motion values smoothed")
+    for k in range(1, n_ids):
+        S[k] = S[k - 1] * np.exp(LS[k])
+        Y[k] = Y[k - 1] + S[k - 1] * Dy[k]
+        X[k] = X[k - 1] + S[k - 1] * Dx[k]
 
-    if not args.no_line:
-        X[:] = 0  # the line defines the centre: no sideways drift
+    if use_line:
+        X[:] = 0
     else:
         X = smooth(X, 9)
-
-    # direction: make Y increase along the swim
-    if Y[-1] < Y[0]:
+    flip = Y[-1] < Y[0]
+    if flip:
         Y = -Y
-        flip = True
-    else:
-        flip = False
-
-    # remove frames where the diver goes backwards / stops (keep monotone)
-    order_ok = np.ones(len(ids), bool)
+    order_ok = np.ones(n_ids, bool)
     ymax = -1e18
-    for i in range(len(ids)):
+    for i in range(n_ids):
         if Y[i] <= ymax:
             order_ok[i] = False
         else:
             ymax = Y[i]
     use = np.where(order_ok)[0]
     log(f"  {len(use)} frames move forward along the line")
+    if len(use) < 3:
+        raise RuntimeError("The camera hardly moves along the line in this clip.")
 
-    # ---------------- pass 2: render ----------------
+    # ---------------- pass 3: render ----------------
     log("Pass 3/3: building the strip ...")
-    band_h = args.band * H  # rows taken from each frame (full res, rect.)
+    band_h = args.band * H
     keepw = args.width * W
+    # the cumulative scale can drift on long clips: keep it within reason
+    Smed = np.median(S[use])
+    Sc = np.clip(S, 0.6 * Smed, 1.6 * Smed)
+    if np.any(Sc[use] != S[use]):
+        log(f"  scale drift limited on {(Sc[use] != S[use]).sum()} frames")
+    S = Sc
     Smax = S[use].max()
     cw = int(np.ceil(keepw * Smax)) + 4
-    y_lo = Y[use].min() - H * Smax
-    y_hi = Y[use].max() + H * Smax
+    y_lo = Y[use].min() - H * Smax / 2 - 2
+    y_hi = Y[use].max() + H * Smax / 2 + 2
     ch = int(np.ceil(y_hi - y_lo)) + 4
-    if cw * ch > 400e6:
-        sys.exit("Strip would be too large; use --start/--end or --width.")
     log(f"  raw strip size {cw} x {ch} px")
-    acc = np.zeros((ch, cw, 3), np.float32)
-    wsum = np.zeros((ch, cw), np.float32)
+    if cw * ch > 1.0e9:
+        raise RuntimeError(
+            f"Strip would be too large ({cw} x {ch} px, over 1 billion "
+            f"pixels, about {cw * ch * 3 / 1e9:.0f} GB of memory). Use "
+            f"--max-width 1920 (default) or smaller, a shorter start/end, or "
+            f"a smaller width.")
+    # finished rows go straight to the 8-bit strip; only a rolling window
+    # of rows is kept in floating point (much less memory)
+    strip = np.zeros((ch, cw, 3), np.uint8)
+    filled = np.zeros(ch, bool)
+    colmask = np.zeros(cw, bool)
+    B = int(H * Smax + band_h * Smax) + 8
+    acc = np.zeros((B, cw, 3), np.float32)
+    wsum = np.zeros((B, cw), np.float32)
+    base = [0]
 
-    # triangular weight profile along the band, full width across
+    def flush(upto):
+        """Write rows [base, upto) to the strip and slide the window."""
+        n = min(max(0, upto - base[0]), B, ch - base[0])
+        if n <= 0:
+            return
+        w = wsum[:n]
+        m = w > 0
+        out_ = np.zeros((n, cw, 3), np.uint8)
+        out_[m] = np.clip(acc[:n][m] / w[m][:, None], 0, 255).astype(np.uint8)
+        strip[base[0]:base[0] + n] = out_
+        filled[base[0]:base[0] + n] = m.any(1)
+        colmask[m.any(0)] = True
+        acc[:B - n] = acc[n:]
+        acc[B - n:] = 0
+        wsum[:B - n] = wsum[n:]
+        wsum[B - n:] = 0
+        base[0] += n
     useset = set(use.tolist())
+    sgn = -1.0 if flip else 1.0
+    adv = np.median(np.diff(Y[use])) if len(use) > 1 else 10.0
+    sharp_sigma = max(1.5, 0.6 * adv)
     k = 0
     for idx, fr in read_frames():
+        if k >= n_ids:
+            break
         if k not in useset:
             k += 1
             continue
         Rm = to3(rect_matrix(xcs[k], angs[k], W, H))
-        # rectified -> canvas: scale about frame centre, then place
         s = S[k]
-        sgn = -1.0 if flip else 1.0
-        # (when the swim runs towards the top of the frame, turn frames 180
-        # degrees so the strip is not mirrored)
         A = np.array([[sgn * s, 0, cw / 2 + sgn * X[k] - sgn * s * W / 2],
                       [0, sgn * s, (Y[k] - y_lo) - sgn * s * H / 2],
                       [0, 0, 1]])
-        T = A @ Rm  # original -> canvas
+        T = A @ Rm
         half = band_h * s / 2
         first, last = k == use[0], k == use[-1]
-        # the first and last frames also give everything before / after them
         lo = H * s / 2 if first else half
         hi = H * s / 2 if last else half
-        r0 = int(np.floor(Y[k] - y_lo - lo))
-        r1 = int(np.ceil(Y[k] - y_lo + hi)) + 1
-        r0, r1 = max(0, r0), min(ch, r1)
+        r0 = max(0, int(np.floor(Y[k] - y_lo - lo)))
+        r1 = min(ch, int(np.ceil(Y[k] - y_lo + hi)) + 1)
         if r1 <= r0:
             k += 1
             continue
@@ -426,115 +1077,179 @@ def main():
         valid = cv2.warpAffine(np.ones((H, W), np.uint8), Troi[:2],
                                (cw, r1 - r0), flags=cv2.INTER_NEAREST)
         rows = np.arange(r0, r1) - (Y[k] - y_lo)
-        wr = np.clip(1.0 - np.abs(rows) / max(half, 1), 0, 1)
+        if args.blend == "sharp":
+            # each row comes mostly from the nearest frame: no ghost copies
+            # when the alignment is not perfect, but seams can show
+            # sigma follows the local spacing between frames, and a tiny
+            # floor keeps rows between two distant frames from staying empty
+            i_ = np.searchsorted(use, k)
+            gaps_ = [Y[use[j]] - Y[use[j - 1]] for j in (i_, i_ + 1)
+                     if 0 < j < len(use)]
+            sig = max(1.5, 0.6 * max(gaps_)) if gaps_ else sharp_sigma
+            wr = np.maximum(np.exp(-0.5 * (rows / sig) ** 2), 1e-30)
+            wr[np.abs(rows) > half] = 0
+        else:
+            wr = np.clip(1.0 - np.abs(rows) / max(half, 1), 0, 1)
         if first:
             wr[rows < 0] = np.maximum(wr[rows < 0], 1e-2)
         if last:
             wr[rows > 0] = np.maximum(wr[rows > 0], 1e-2)
-        wr = wr.astype(np.float32)
         cols = np.arange(cw) - cw / 2
         wc = (np.abs(cols) <= keepw * s / 2).astype(np.float32)
-        wgt = wr[:, None] * wc[None, :] * valid
-        acc[r0:r1] += patch.astype(np.float32) * wgt[..., None]
-        wsum[r0:r1] += wgt
+        wgt = wr.astype(np.float32)[:, None] * wc[None, :] * valid
+        while r1 - base[0] > B:
+            before = base[0]
+            flush(min(r0, r1 - B))
+            if base[0] == before:
+                break
+        r1 = min(r1, base[0] + B)
+        patch, wgt = patch[:r1 - r0], wgt[:r1 - r0]
+        a0 = r0 - base[0]
+        if a0 < 0:  # should not happen (frames move forward); clip
+            patch, wgt, r0, a0 = patch[-a0:], wgt[-a0:], base[0], 0
+        acc[a0:a0 + (r1 - r0)] += patch.astype(np.float32) * wgt[..., None]
+        wsum[a0:a0 + (r1 - r0)] += wgt
         k += 1
-        if k % 200 == 0:
-            log(f"  {k}/{len(ids)} frames")
+        if k % 50 == 0:
+            P(0.62 + 0.3 * k / n_ids)
+        if k % max(1, n_ids // 10) == 0:
+            log(f"  {k}/{n_ids} frames ({time.time() - t0:.0f} s)")
 
-    strip = np.zeros_like(acc, np.uint8)
-    m = wsum > 1e-3
-    strip[m] = np.clip(acc[m] / wsum[m][:, None], 0, 255).astype(np.uint8)
-    # trim empty rows/cols
-    rr = np.where(m.any(1))[0]
-    cc = np.where(m.any(0))[0]
+    while base[0] < ch:
+        flush(base[0] + B)
+    rr = np.where(filled)[0]
+    cc = np.where(colmask)[0]
     strip = strip[rr[0]:rr[-1] + 1, cc[0]:cc[-1] + 1]
     line_x = int(cw / 2 - cc[0])
-    del acc, wsum
 
+    results = {"line_type": line_kind, "outputs": {}}
     horiz = cv2.rotate(strip, cv2.ROTATE_90_COUNTERCLOCKWISE)
-    # after CCW rotation, the end of the strip (bottom) goes to the right
-    # and the line ends up horizontal
     p_raw = os.path.join(out, f"{name}_strip.jpg")
-    cv2.imwrite(p_raw, horiz, [cv2.IMWRITE_JPEG_QUALITY, 92])
+    save_jpg(p_raw, horiz, log)
+    results["outputs"]["raw"] = p_raw
     log(f"Saved {p_raw}")
+    P(0.93)
 
-    # ---------------- scale with 1 m marks ----------------
-    marks = []
-    if not args.no_marks and not args.no_line:
-        ppm_guess = W * np.median(S[use]) / 1.6  # frame ~1.6 m wide (guess)
+    # ---------------- scale ----------------
+    ctrl = None          # (pos, met) raw row -> metres
+    m_origin, m_sign = 0.0, 1.0
+    scale_note = "not scaled"
+    ppm_guess = W * np.median(S[use]) / 1.6  # frame ~1.6 m wide (guess)
+    if use_line and not args.no_scale and line_kind == "orange":
         marks = find_marks(strip, line_x, ppm_guess)
-        # refine guess from the median spacing and redo
         if len(marks) >= 3:
-            sp = np.median(np.diff([m_[0] for m_ in marks]))
-            marks = find_marks(strip, line_x, sp)
+            sp = np.median(np.diff([m_[0] for m_ in marks]) /
+                           np.diff([m_[2] for m_ in marks]))
+            if not 0.67 < sp / ppm_guess < 1.5:  # first guess was far off
+                marks = find_marks(strip, line_x, sp)
         ys_m = np.array([m_[0] for m_ in marks], float)
-        log(f"  found {len(ys_m)} dark marks on the line")
+        nmiss = (marks[-1][2] - marks[0][2] + 1 - len(marks)) if marks else 0
+        log(f"  found {len(ys_m)} black marks on the line"
+            f"{f' ({nmiss} missed mark(s) bridged)' if nmiss else ''}")
         with open(os.path.join(out, f"{name}_marks.csv"), "w", newline="") as fh:
-            wr_ = csv.writer(fh)
-            wr_.writerow(["mark", "position_px_raw_strip", "gap_px", "strength"])
-            for i, (y_, s_) in enumerate(marks):
+            w_ = csv.writer(fh)
+            w_.writerow(["mark", "metre", "position_px_raw_strip", "gap_px",
+                         "strength"])
+            for i, (y_, s_, u_) in enumerate(marks):
                 gap = "" if i == 0 else y_ - marks[i - 1][0]
-                wr_.writerow([i, y_, gap, round(s_, 1)])
+                w_.writerow([i, u_ * args.mark_spacing, y_, gap, round(s_, 1)])
         if len(ys_m) >= 3:
-            gaps = np.diff(ys_m)
+            gaps = np.diff(ys_m) / np.diff([m_[2] for m_ in marks])
             med = np.median(gaps)
-            ok = np.all((gaps > 0.5 * med) & (gaps < 2.0 * med))
             log(f"  mark spacing px: {gaps.astype(int).tolist()}")
-            if not ok:
+            if not np.all((gaps > 0.5 * med) & (gaps < 2.0 * med)):
                 log("  WARNING: uneven mark spacing (a mark may be missed or a "
                     "false one found); check the marks CSV and preview.")
-            # piecewise-linear resample: mark i -> i metres
-            L = strip.shape[0]
-            # extend before first and after last mark with local spacing
-            pos = np.concatenate([[ys_m[0] - gaps[0] * (ys_m[0] / gaps[0])],
-                                  ys_m,
-                                  [L - 1]])
-            met = np.concatenate([[-(ys_m[0] / gaps[0])],
-                                  np.arange(len(ys_m)),
-                                  [len(ys_m) - 1 + (L - 1 - ys_m[-1]) / gaps[-1]]])
-            out_len = int((met[-1] - met[0]) * args.ppm)
-            m_out = met[0] + np.arange(out_len) / args.ppm
-            src_rows = np.interp(m_out, met, pos).astype(np.float32)
-            # local raw px per metre for each output row (along-track
-            # derivative), also used across the line so tiles keep their
-            # true shape even where the height above the bottom changed
-            local = np.gradient(src_rows) * args.ppm  # raw px per metre
-            local = np.clip(local, 0.3 * med, 3 * med)
-            half_w = int(max(line_x, strip.shape[1] - line_x) *
-                         args.ppm / local.min())
-            out_w = 2 * half_w
-            u = (np.arange(out_w, dtype=np.float32) - half_w) / args.ppm
-            mapx = (line_x + u[None, :] * local[:, None]).astype(np.float32)
-            mapy = np.repeat(src_rows[:, None], out_w, 1).astype(np.float32)
-            scaled = cv2.remap(strip, mapx, mapy, cv2.INTER_LINEAR,
-                               borderMode=cv2.BORDER_CONSTANT, borderValue=0)
-            del mapx, mapy
-            # trim empty columns
-            cols = np.where(scaled.max(axis=(0, 2)) > 0)[0]
-            scaled = scaled[:, cols[0]:cols[-1] + 1]
-            sh = cv2.rotate(scaled, cv2.ROTATE_90_COUNTERCLOCKWISE)
-            p_sc = os.path.join(out, f"{name}_strip_scaled.jpg")
-            cv2.imwrite(p_sc, sh, [cv2.IMWRITE_JPEG_QUALITY, 92])
-            log(f"Saved {p_sc}  ({args.ppm} px per metre, first mark = 0 m)")
-            # preview with ticks
-            x0 = int(-met[0] * args.ppm)
-            pv = sh.copy()
-            for i in range(len(ys_m)):
-                x = x0 + i * args.ppm
-                cv2.line(pv, (x, 0), (x, pv.shape[0] - 1), (0, 255, 255), 3)
-                cv2.putText(pv, f"{i} m", (x + 8, 60), cv2.FONT_HERSHEY_SIMPLEX,
-                            2, (0, 255, 255), 4)
-            f = 2400 / pv.shape[1] if pv.shape[1] > 2400 else 1
-            pv = cv2.resize(pv, None, fx=f, fy=f, interpolation=cv2.INTER_AREA)
-            cv2.imwrite(os.path.join(out, f"{name}_preview.jpg"), pv)
+            ctrl = metres_from_marks(marks, strip.shape[0], args.mark_spacing)
+            scale_note = f"scaled on black marks every {args.mark_spacing:g} m"
+            results["marks"] = len(ys_m)
         else:
-            log("  not enough marks found for 1 m scaling; raw strip only")
-    if not os.path.exists(os.path.join(out, f"{name}_preview.jpg")):
-        f = 2400 / horiz.shape[1] if horiz.shape[1] > 2400 else 1
-        pv = cv2.resize(horiz, None, fx=f, fy=f, interpolation=cv2.INTER_AREA)
-        cv2.imwrite(os.path.join(out, f"{name}_preview.jpg"), pv)
+            log("  not enough marks found for scaling; raw strip only")
+    elif use_line and not args.no_scale and line_kind == "white":
+        widths = tape_width_profile(strip, line_x, ppm_guess, args.tape_width)
+        r = metres_from_tape(widths, args.tape_width, strip.shape[0], ppm_guess,
+                             args.tape_start, args.tape_end, log, strip, line_x)
+        if r is not None:
+            pos, met, info, m_origin, m_sign = r
+            ctrl = (pos, met)
+            results.update(info)
+            if info.get("graduation_coverage", 0) >= 0.3:
+                scale_note = "scaled on tape 1 cm graduations"
+            else:
+                scale_note = f"scaled on tape width ({args.tape_width:g} mm)"
+            if "tape_reading_correction" in info:
+                scale_note += (f" + tape readings {args.tape_start:g}-"
+                               f"{args.tape_end:g} m")
+            elif "graduations" not in scale_note:
+                scale_note += ", approx. - check against tape numbers"
+            with open(os.path.join(out, f"{name}_tape_width.csv"), "w",
+                      newline="") as fh:
+                w_ = csv.writer(fh)
+                w_.writerow(["row_raw_strip", "metres", "tape_width_px"])
+                for i in range(0, strip.shape[0], 10):
+                    w_.writerow([i, round(float(met[i]), 4),
+                                 "" if not np.isfinite(widths[i])
+                                 else round(float(widths[i]), 2)])
+        else:
+            log("  tape not measured well enough for scaling; raw strip only")
 
+    labelled_src = horiz
+    ppm_lab, m0_lab = None, 0.0
+    if ctrl is not None:
+        pos, met = ctrl
+        scaled, m0 = resample_strip(strip, line_x, pos, met, args.ppm)
+        sh = cv2.rotate(scaled, cv2.ROTATE_90_COUNTERCLOCKWISE)
+        p_sc = os.path.join(out, f"{name}_strip_scaled.jpg")
+        save_jpg(p_sc, sh, log)
+        results["outputs"]["scaled"] = p_sc
+        results["length_m"] = round(float(met[-1] - met[0]), 2)
+        log(f"Saved {p_sc}  ({args.ppm} px per metre, "
+            f"length {met[-1] - met[0]:.2f} m)")
+        labelled_src = sh
+        ppm_lab = args.ppm
+        m0_lab = m_origin + m_sign * m0
+        if line_kind == "orange":
+            scale_note += ", first mark = 0 m"
+
+    lines = info_lines(meta, args, line_kind, scale_note)
+    if not args.no_labels:
+        lab = add_header(labelled_src, lines, ppm_lab, m0_lab, m_sign)
+        p_lab = os.path.join(out, f"{name}_strip_labelled.jpg")
+        save_jpg(p_lab, lab, log)
+        results["outputs"]["labelled"] = p_lab
+        log(f"Saved {p_lab}")
+    # preview: small, always labelled
+    f = 2400 / labelled_src.shape[1] if labelled_src.shape[1] > 2400 else 1
+    pv = cv2.resize(labelled_src, None, fx=f, fy=f, interpolation=cv2.INTER_AREA)
+    pv = add_header(pv, lines, ppm_lab * f if ppm_lab else None, m0_lab, m_sign,
+                    max_text_h=24)
+    p_pv = os.path.join(out, f"{name}_preview.jpg")
+    cv2.imwrite(p_pv, pv, [cv2.IMWRITE_JPEG_QUALITY, 90])
+    results["outputs"]["preview"] = p_pv
+
+    info = {"video": os.path.basename(args.video), "dive": meta,
+            "line_type": line_kind, "scale": scale_note,
+            "settings": {k: getattr(args, k) for k in
+                         ("start", "end", "step", "band", "width", "k1", "ppm",
+                          "max_width", "match_zone", "blend",
+                          "torch", "color", "tape_width", "tape_start",
+                          "tape_end", "mark_spacing")},
+            "results": {k: v for k, v in results.items() if k != "outputs"},
+            "created": dt.datetime.now().isoformat(timespec="seconds")}
+    with open(os.path.join(out, f"{name}_info.json"), "w") as fh:
+        json.dump(info, fh, indent=2)
     log(f"Finished in {time.time()-t0:.0f} s. Results in: {out}")
+    P(1.0)
+    results["out"] = out
+    return results
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    try:
+        run(args, log=lambda m: print(m, flush=True))
+    except RuntimeError as e:
+        sys.exit(str(e))
 
 
 if __name__ == "__main__":
