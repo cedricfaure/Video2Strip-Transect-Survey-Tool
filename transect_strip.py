@@ -701,10 +701,10 @@ def build_parser():
                    help="height of the central zone used to measure the "
                         "motion, as a fraction of the frame (default 0.4; "
                         "1 = whole frame)")
-    g.add_argument("--blend", choices=("feather", "sharp"), default="feather",
-                   help="feather = smooth blend of overlapping bands "
-                        "(default); sharp = each row from the nearest frame, "
-                        "fewer ghost copies over tall corals")
+    g.add_argument("--blend", choices=("feather", "sharp"), default="sharp",
+                   help="sharp = each row mostly from the nearest frame, "
+                        "fewer ghost copies over tall corals (default); "
+                        "feather = smooth blend of overlapping bands")
     g.add_argument("--max-width", type=int, default=1920,
                    help="reduce wider frames (e.g. 4K) to this width before "
                         "processing; much faster (default 1920, 0 = full size)")
@@ -1032,7 +1032,7 @@ def run(args, log=print, progress=None):
         if n <= 0:
             return
         w = wsum[:n]
-        m = w > 1e-3
+        m = w > 0
         out_ = np.zeros((n, cw, 3), np.uint8)
         out_[m] = np.clip(acc[:n][m] / w[m][:, None], 0, 255).astype(np.uint8)
         strip[base[0]:base[0] + n] = out_
@@ -1080,7 +1080,13 @@ def run(args, log=print, progress=None):
         if args.blend == "sharp":
             # each row comes mostly from the nearest frame: no ghost copies
             # when the alignment is not perfect, but seams can show
-            wr = np.exp(-0.5 * (rows / sharp_sigma) ** 2)
+            # sigma follows the local spacing between frames, and a tiny
+            # floor keeps rows between two distant frames from staying empty
+            i_ = np.searchsorted(use, k)
+            gaps_ = [Y[use[j]] - Y[use[j - 1]] for j in (i_, i_ + 1)
+                     if 0 < j < len(use)]
+            sig = max(1.5, 0.6 * max(gaps_)) if gaps_ else sharp_sigma
+            wr = np.maximum(np.exp(-0.5 * (rows / sig) ** 2), 1e-30)
             wr[np.abs(rows) > half] = 0
         else:
             wr = np.clip(1.0 - np.abs(rows) / max(half, 1), 0, 1)

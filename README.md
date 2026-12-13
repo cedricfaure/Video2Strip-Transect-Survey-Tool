@@ -174,7 +174,7 @@ be read or only the tape width was used.
 | `--step 2` | 2 | Use every 2nd frame. `1` = every frame (slower, a bit more precise). |
 | `--width 0.6` | 1.0 | Keep only the middle 60% across the line (narrower belt, less edge warping). |
 | `--ppm 1000` | 1000 | Pixels per metre of the scaled strip. |
-| `--blend sharp` | feather | Each row comes from the nearest frame instead of a smooth blend: fewer ghost (repeated) copies of tall corals, but seams can show. |
+| `--blend feather` | sharp | `sharp`: each row comes mostly from the nearest frame, so tall corals appear once. `feather`: smooth blend of many frames, softer seams but ghost copies over tall corals. |
 | `--match-zone 0.4` | 0.4 | Part of the frame (centre, fraction of height) used to measure the motion. Smaller follows the strip's own content better over rough reef; `1` = whole frame. |
 | `--max-width 1920` | 1920 | 4K frames are reduced to this width first (3 to 4 times faster, less memory). `0` = full resolution. |
 | `--k1 -0.03` | 0 | Extra lens straightening if straight edges still curve. Try small values. |
@@ -205,8 +205,9 @@ Objects that stand up from the bottom (coral heads, sponges, sea fans) move
 across the frame faster than the sand around them: this is parallax. The strip
 is aligned on the bottom, so these objects end up repeated, stretched or
 ghosted. The script reduces it (motion measured in the central zone only,
-jumps in the motion repaired, `--blend sharp`, `--width 0.6` to drop the frame
-edges where it is worst), but filming matters most:
+jumps in the motion repaired, sharp blending by default, `--width 0.7` to drop
+the frame edges where it is worst; on GX010269 this removed the breaks and the
+repeated copies), but filming matters most:
 
 - **Swim higher.** Parallax grows with relief divided by camera height. At 1 m
   above 40 cm corals it is severe; at 2 m it is half. 4K keeps enough detail.
