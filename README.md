@@ -2,7 +2,13 @@
 
 Turn a downward-facing GoPro video of a reef transect into **one long, straight,
 metre-scaled strip image** of the seabed under the line. Free, open source, runs
-offline on an ordinary laptop (Windows, macOS or Linux).
+offline on an ordinary laptop (Windows, macOS or Linux), with a simple window
+or from the command line.
+
+Works with two kinds of transect line:
+
+- an **orange line** (e.g. SMB reel line) with a **black tape mark every metre**;
+- a **white measuring tape** (e.g. a 30 m fibreglass survey tape).
 
 ![Sample strip from a pool test, metre ticks drawn on the black 1 m marks](docs/sample_preview.jpg)
 
@@ -26,7 +32,8 @@ software build the transect image afterwards. General panorama stitchers do this
 badly on transect video: the camera moves along a line rather than rotating, the
 speed and height above the bottom change all the time, and sunlight ripples move
 across the scene. This script uses the **transect line itself** as the guide and
-the **1 m marks on the line** as the ruler.
+the **marks on the line** (black tape marks, or the printed graduations of a
+measuring tape) as the ruler.
 
 ## How it works
 
@@ -39,24 +46,42 @@ distorted part. The script automates that and adds scaling:
    times.
 2. **Optional lens correction.** A one-parameter radial correction (`--k1`) for
    residual barrel distortion.
-3. **Lock onto the line.** In each frame the orange line is found (local redness in
-   Lab colour space, then a robust RANSAC line fit). The frame is rotated and
-   shifted so the line is vertical and centred. This removes heading changes and
+3. **Optional lighting fixes.** `--torch` evens out the bright spot and dark
+   corners of a dive torch (a flat field averaged over the clip). `--color`
+   removes the overall blue/green cast (fixed grey-world gains for the clip).
+4. **Lock onto the line.** In each frame the line is found (orange: local
+   redness in Lab colour space; white tape: locally bright, colourless pixels),
+   then fitted with a robust RANSAC line. With `--line auto` the script tries
+   both on sample frames and picks the better one; it also turns the frames 90
+   degrees if the line runs across the frame. Each frame is rotated and shifted
+   so the line is vertical and centred, which removes heading changes and
    sideways drift. Line positions are smoothed over about half a second.
-4. **Measure the motion.** Each line-locked frame is matched to the previous one
+5. **Measure the motion.** Each line-locked frame is matched to the previous one
    (ORB features, RANSAC similarity transform; phase correlation as a fallback).
    This gives how far the camera moved along the line and any change of scale,
    which is a change of height above the bottom. Frames where the diver stops or
    backs up are dropped.
-5. **Blend central bands.** Only a narrow band (`--band`, 12% of frame height by
+6. **Blend central bands.** Only a narrow band (`--band`, 12% of frame height by
    default) around the centre of each frame is pasted on the strip, with a
    triangular weight so neighbouring bands blend smoothly. Many overlapping bands
    also average out moving sunlight patterns.
-6. **Scale with the 1 m marks.** The black tape marks are found along the line
-   (the line gets darker and loses its orange colour). Each 1 m segment is then
-   stretched to exactly 1 m, along and across the line, at a fixed resolution
-   (1000 px per metre by default, so 1 mm per pixel). This corrects uneven swim
-   speed and height, including a sudden depth change.
+7. **Scale to true metres.** The strip is resampled at a fixed resolution
+   (1000 px per metre by default, so 1 mm per pixel), along and across the line.
+   This corrects uneven swim speed and height, including a sudden depth change.
+   - *Orange line:* the black marks are found along the line (the line gets
+     darker and loses its orange colour) and each segment between marks is
+     stretched to exactly 1 m (`--mark-spacing`).
+   - *White tape:* the 1 cm graduations printed on the tape are read with a
+     sliding Fourier transform along the tape, which gives the local pixels per
+     metre. Where they are not readable, the apparent tape width (`--tape-width`,
+     13 mm by default; measure yours) is used instead, which is less precise. If
+     you give the tape readings at the start and end of the strip
+     (`--tape-start`, `--tape-end`), the total length is forced to match them and
+     the ruler shows the tape's own numbers.
+8. **Label.** A labelled copy gets a header with the dive information (site,
+   transect, depth, date, time, surveyor, notes), the line type and scale method,
+   and a metre ruler with 10 cm ticks. Date and time are read from the video file
+   when you leave them empty.
 
 ## Installation
 
@@ -72,19 +97,41 @@ pip install -r requirements.txt
 ```
 
 This installs [opencv-python](https://pypi.org/project/opencv-python/) and
-[numpy](https://pypi.org/project/numpy/).
+[numpy](https://pypi.org/project/numpy/). The window uses tkinter, which comes with
+the standard Python installers for Windows and macOS (on Linux you may need the
+`python3-tk` package).
 
 ## Usage
 
-**Easiest (Windows):** drag the GoPro video onto `make_strip.bat`. A window shows
-progress (about 2 to 5 minutes for a 75-second clip). Results go to a new folder
-next to the video called `<video name>_mosaic`.
+### Window (easiest)
+
+Double-click `run_gui.bat` (Windows) or run `python transect_gui.py`.
+
+![The strip mosaic window](docs/gui.png)
+
+1. Pick the video. Date and time are filled in from the file.
+2. Choose the line type, or leave it on automatic.
+3. Tick **Torch used** if you filmed with a dive torch, and **Remove colour
+   cast** for blue/green footage. Set start and end times to skip the descent.
+4. Type the dive information. It is printed on the labelled image.
+5. Press **Make strip**, then **Open results**.
+
+The window remembers your settings (except video, date, time and tape readings)
+for next time.
+
+### Drag and drop (Windows)
+
+Drag the GoPro video onto `make_strip.bat`: it runs with default settings and
+automatic line detection. Results go to a new folder next to the video called
+`<video name>_mosaic`. About 2 to 5 minutes for a 75-second clip.
 
 **Command line:**
 
 ```
 python transect_strip.py GX010252.MP4
 python transect_strip.py GX010252.MP4 --start 3 --end 70
+python transect_strip.py GX010300.MP4 --line white --tape-start 0 --tape-end 30 \
+       --torch --color --site "Jemeluk Bay" --depth 12 --transect T1
 python transect_strip.py --help
 ```
 
@@ -92,52 +139,86 @@ python transect_strip.py --help
 
 | File | What it is |
 |---|---|
-| `*_strip_scaled.jpg` | Strip resampled so the marks are exactly 1 m apart (1000 px per metre by default). First mark found = 0 m. **Use this one for scoring.** |
-| `*_strip.jpg` | Raw strip before the 1 m correction. |
-| `*_preview.jpg` | Small preview with the metre ticks drawn, to check the marks were found. |
-| `*_marks.csv` | Position of each mark in the raw strip and the gap to the previous one ([sample](docs/sample_marks.csv)). |
+| `*_strip_scaled.jpg` | Strip resampled to true metres (1000 px per metre by default), no text on it. **Use this one for scoring** (e.g. upload to ReefCloud). |
+| `*_strip_labelled.jpg` | Same strip with the dive information header and a metre ruler. For reports and archives. |
+| `*_strip.jpg` | Raw strip before scaling. |
+| `*_preview.jpg` | Small labelled preview, to check the result quickly. |
+| `*_info.json` | Dive information, settings used, line type, scale method and length. |
+| `*_marks.csv` | Orange line: position of each mark in the raw strip and the gap to the previous one ([sample](docs/sample_marks.csv)). |
+| `*_tape_width.csv` | White tape: apparent tape width and metres along the raw strip. |
 
-Always open the preview. If a tick is not on a black mark, use the raw strip or
-re-film. The console also prints the mark spacing: very uneven numbers mean a mark
-was missed or a dark spot was taken for a mark.
+Always open the preview. With the orange line, the ruler's whole metres should sit
+on the black marks; very uneven mark spacing in the log means a mark was missed
+or a dark spot was taken for a mark. With the white tape, compare the ruler with
+the numbers printed on the tape; the log says whether the 1 cm graduations could
+be read or only the tape width was used.
 
 ### Options
 
 | Option | Default | When to change it |
 |---|---|---|
+| `--line auto` | auto | `orange` (line with black marks), `white` (measuring tape) or `auto`. |
+| `--mark-spacing 1` | 1 | Distance between the black marks on the orange line (m). |
+| `--tape-width 13` | 13 | Width of the white tape in mm. Only used where the graduations can't be read. |
+| `--tape-start 0 --tape-end 30` | none | Tape readings (m) at the start and end of the strip. Fixes the total length and numbers the ruler. |
+| `--torch` | off | Even out uneven torch lighting and dark corners. |
+| `--color` | off | Remove the blue/green colour cast. |
+| `--site --transect --depth --date --time --surveyor --notes` | empty | Dive information printed on the labelled image. Date and time default to the video's recording time. |
 | `--start S --end S` | whole video | Cut the descent and turnaround (seconds). |
 | `--band 0.12` | 0.12 | Height of the central band taken from each frame. Smaller = less lens warping but more sensitive to bad frames. Larger = smoother, blurrier. |
 | `--step 2` | 2 | Use every 2nd frame. `1` = every frame (slower, a bit more precise). |
 | `--width 0.6` | 1.0 | Keep only the middle 60% across the line (narrower belt, less edge warping). |
 | `--ppm 1000` | 1000 | Pixels per metre of the scaled strip. |
 | `--k1 -0.03` | 0 | Extra lens straightening if straight edges still curve. Try small values. |
-| `--line-contrast 8` | 12 | Lower it if the orange line is not found (murky water, red light lost at depth). |
-| `--no-line` | off | Videos without a line (straightening then uses image matching only). |
-| `--no-marks` | off | Skip the 1 m scaling. |
+| `--line-contrast 8` | 12 orange, 18 white | Lower it if the line is not found (murky water, red light lost at depth). |
+| `--no-line` | off | Videos without a line (straightening then uses image matching only, no scaling). |
+| `--no-scale` | off | Skip the metre scaling. |
+| `--no-labels` | off | Don't write the labelled copy. |
 | `-o FOLDER` | next to video | Output folder. |
 
 ## Filming tips
 
 - Keep the line in frame the whole time, near the centre, roughly along one side
   of the frame.
-- Put a clearly visible black mark on the line every 1 m (a wider band of tape
-  helps in murky water).
+- Orange line: put a clearly visible black mark on the line every 1 m (a wider
+  band of tape helps in murky water).
+- White tape: keep the graduated face up and the tape flat and tight. Film close
+  enough to see the centimetre ticks (they make the scale precise). Note the
+  tape reading where you start and stop filming.
+- Torch: keep it pointing the same way through the whole clip; the correction
+  assumes the light pattern stays put in the frame.
 - Swim slowly and steadily. Stops are fine; backing up is ignored.
 - Start and stop recording over the line, not during the descent.
 - A light line drifts: anchor both ends and add weights every 2 to 3 m.
 
 ## Known limits
 
-- Tested so far on one pool video (Linux). Sea footage, depth colour loss and
-  Windows decoding still need testing.
+- Tested so far on one pool video and on synthetic videos (Linux). Real sea
+  footage and Windows decoding still need testing.
 - Objects with height (coral heads, walls) show some parallax smearing; the strip
   is accurate for the surface the line lies on.
 - Distance before the first mark and after the last mark uses the nearest 1 m gap.
 - Some PCs cannot decode GoPro H.265 (HEVC) video in OpenCV. The script then stops
   with a message. Workaround: re-export the clip as H.264 MP4 and run the script on
   that.
-- The orange line detector assumes a reddish/orange line. Other colours need a
-  code change.
+- The line detector knows an orange/red line and a white tape. Other colours
+  need a code change.
+- White tape scale from the tape width alone is approximate (about 5 to 10% in
+  tests); use the tape readings or film close enough for the graduations.
+
+## Testing without real footage
+
+`tests/make_synthetic.py` makes a synthetic transect video with a known length
+(uneven speed, heading wobble, a height step, optional torch and colour cast):
+
+```
+python tests/make_synthetic.py /tmp/orange.mp4 --line orange
+python tests/make_synthetic.py /tmp/white.mp4 --line white --torch
+python transect_strip.py /tmp/white.mp4 --torch --color
+```
+
+On these, the strip length came out within 1% (orange line, black marks) and 0.3%
+(white tape, graduations) of the true 7.36 m.
 
 ## Licence
 
