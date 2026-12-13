@@ -68,9 +68,13 @@ distorted part. The script automates that and adds scaling:
 7. **Scale to true metres.** The strip is resampled at a fixed resolution
    (1000 px per metre by default, so 1 mm per pixel), along and across the line.
    This corrects uneven swim speed and height, including a sudden depth change.
-   - *Orange line:* the black marks are found along the line (the line gets
-     darker and loses its orange colour) and each segment between marks is
-     stretched to exactly 1 m (`--mark-spacing`).
+   - *Orange line:* the black marks are found on the line itself (the line's
+     own pixels lose their orange colour and get darker, so dark rocks or
+     shadows beside the line are ignored). Among the candidates, the script
+     keeps the chain of marks with the best total strength whose spacing stays
+     consistent (it may change slowly with the camera height; a missed mark
+     is bridged). Each segment between marks is then stretched to exactly 1 m
+     (`--mark-spacing`).
    - *White tape:* the 1 cm graduations printed on the tape are read with a
      sliding Fourier transform along the tape, which gives the local pixels per
      metre. Where they are not readable, the apparent tape width (`--tape-width`,
@@ -123,7 +127,7 @@ for next time.
 
 Drag the GoPro video onto `make_strip.bat`: it runs with default settings and
 automatic line detection. Results go to a new folder next to the video called
-`<video name>_mosaic`. About 2 to 5 minutes for a 75-second clip.
+`<video name>_mosaic`. A 60-second clip takes roughly 5 to 15 minutes on a laptop (4K is reduced to 1080p first; `--step 4` halves the time for 60 fps footage).
 
 **Command line:**
 
@@ -164,6 +168,7 @@ be read or only the tape width was used.
 | `--torch` | off | Even out uneven torch lighting and dark corners. |
 | `--color` | off | Remove the blue/green colour cast. |
 | `--site --transect --depth --date --time --surveyor --notes` | empty | Dive information printed on the labelled image. Date and time default to the video's recording time. |
+| `--utc-offset 8` | computer's time zone | GoPros store the recording time in UTC; this converts it to local time (8 = Bali). |
 | `--start S --end S` | whole video | Cut the descent and turnaround (seconds). |
 | `--band 0.12` | 0.12 | Height of the central band taken from each frame. Smaller = less lens warping but more sensitive to bad frames. Larger = smoother, blurrier. |
 | `--step 2` | 2 | Use every 2nd frame. `1` = every frame (slower, a bit more precise). |
@@ -218,8 +223,9 @@ python tests/make_synthetic.py /tmp/white.mp4 --line white --torch
 python transect_strip.py /tmp/white.mp4 --torch --color
 ```
 
-On these, the strip length came out within 1% (orange line, black marks) and 0.3%
-(white tape, graduations) of the true 7.36 m.
+On these, the strip length came out within 0.3% of the true 7.36 m, for the
+orange line (also with dark rocks beside the line, `--rocks`) and for the white
+tape read from its graduations.
 
 ## Licence
 

@@ -99,6 +99,19 @@ def mp4_creation_time(path):
     return None
 
 
+def video_local_time(path, utc_offset=None):
+    """Recording time of the video in local time. Recent GoPros store UTC in
+    the MP4 header; it is shifted by utc_offset hours, or by this computer's
+    time zone when utc_offset is None."""
+    ct = mp4_creation_time(path)
+    if ct is None:
+        return None
+    ct = ct.replace(tzinfo=dt.timezone.utc)
+    if utc_offset is None:
+        return ct.astimezone().replace(tzinfo=None)
+    return (ct + dt.timedelta(hours=utc_offset)).replace(tzinfo=None)
+
+
 def line_score(img_small, kind):
     """Map where the line is bright. orange: local redness. white: local
     lightness of low-colour pixels."""
@@ -273,62 +286,111 @@ def estimate_corrections(frames, flatfield, color, log):
 # ----------------------------------------------------------------------------
 # scale: black marks (orange line)
 # ----------------------------------------------------------------------------
-def find_marks(strip, line_x, ppm_guess, half=8):
-    """Black tape marks on the line. strip is vertical (along-track = rows),
-    line at column line_x. A mark = the line gets darker AND loses its orange
-    colour. Returns a sorted list of (row, score)."""
-    col = strip[:, max(0, line_x - half):line_x + half + 1]
-    v = cv2.cvtColor(col, cv2.COLOR_BGR2HSV)[:, :, 2].astype(np.float32).min(1)
-    a = cv2.cvtColor(col, cv2.COLOR_BGR2Lab)[:, :, 1].astype(np.float32).max(1)
+def mark_score(strip, line_x, ppm_guess):
+    """Score along the raw strip (rows) for a black mark ON the line.
+    Only the line's own pixels count, so dark rocks or shadows beside the
+    line are ignored: the line loses its orange colour and gets darker."""
+    half = int(max(8, 0.012 * ppm_guess))
+    x0 = max(0, line_x - half)
+    col = strip[:, x0:line_x + half + 1]
+    a = cv2.cvtColor(col, cv2.COLOR_BGR2Lab)[:, :, 1].astype(np.float32)
+    v = cv2.cvtColor(col, cv2.COLOR_BGR2HSV)[:, :, 2].astype(np.float32)
+    amax = a.max(1)
+    # where the line is, row by row (smoothed long enough to bridge a mark)
+    xc = median_filter1d(a.argmax(1).astype(float), int(0.15 * ppm_guess) | 1)
+    xc = np.clip(np.round(xc).astype(int), 1, a.shape[1] - 2)
+    rows = np.arange(len(xc))
+    vline = (v[rows, xc - 1] + v[rows, xc] + v[rows, xc + 1]) / 3
 
     def hp(x):
         k = int(ppm_guess * 0.25) | 1
         y = x - cv2.blur(x[:, None], (1, k))[:, 0]
         return y / (np.median(np.abs(y)) * 1.4826 + 1e-6)
 
-    score = -hp(v) - hp(a)
-    score = cv2.GaussianBlur(score[:, None], (1, 15), 0)[:, 0]
-    gap = int(0.45 * ppm_guess)
+    score = -hp(amax) - 0.5 * hp(vline)
+    k = max(5, int(0.02 * ppm_guess)) | 1
+    score = cv2.GaussianBlur(score[:, None], (1, k), 0)[:, 0]
+    edge = int(0.05 * ppm_guess) + k  # filters are unreliable at the ends
+    score[:edge] = 0
+    score[-edge:] = 0
+    return score
+
+
+def find_marks(strip, line_x, ppm_guess, max_cand=80):
+    """Black tape marks on the line. strip is vertical (along-track = rows),
+    line at column line_x. Picks the chain of candidate marks with the best
+    total strength whose spacing stays consistent (it may change slowly with
+    the camera height, and a mark may be missed).
+    Returns a sorted list of (row, score, metre_index)."""
+    score = mark_score(strip, line_x, ppm_guess)
+    sep = int(0.25 * ppm_guess)
     order = np.argsort(-score)
     cand = []
-    for y in order[:5000]:
-        if score[y] < 2:
+    taken = np.zeros(len(score), bool)
+    for y in order:
+        if score[y] < 2.5 or len(cand) >= max_cand:
             break
-        if all(abs(y - c) > gap for c, _ in cand):
-            cand.append((int(y), float(score[y])))
-    if not cand:
+        if taken[max(0, y - sep):y + sep + 1].any():
+            continue
+        taken[y] = True
+        cand.append((int(y), float(score[y])))
+    if len(cand) < 3:
+        return [(y, sc, i) for i, (y, sc) in enumerate(sorted(cand))]
+    cand.sort()
+    ys = np.array([c[0] for c in cand], float)
+    ss = np.array([c[1] for c in cand], float)
+    N = len(cand)
+    TAU, MISS, LAM = 3.0, 3.0, 12.5
+    pmin, pmax = 0.3 * ppm_guess, 3.0 * ppm_guess
+    # state (i, j, n): last two marks i < j, n metres between them
+    best = {}
+    back = {}
+    ending = [[] for _ in range(N)]  # states whose last mark is i
+    for j in range(N):
+        for i in range(j):
+            g = ys[j] - ys[i]
+            for n in (1, 2, 3):
+                p = g / n
+                if p < pmin or p > pmax:
+                    continue
+                v0 = ss[i] + ss[j] - 2 * TAU - MISS * (n - 1)
+                bv, bk = v0, None
+                for (h, i2, n2) in ending[i]:
+                    val = best[(h, i2, n2)]
+                    p2 = (ys[i] - ys[h]) / n2
+                    v1 = (val + ss[j] - TAU - MISS * (n - 1)
+                          - LAM * np.log(p / p2) ** 2)
+                    if v1 > bv:
+                        bv, bk = v1, (h, i2, n2)
+                best[(i, j, n)] = bv
+                back[(i, j, n)] = bk
+                ending[j].append((i, j, n))
+    if not best:
         return []
-    top = np.median(sorted([c[1] for c in cand], reverse=True)[:4])
-    thr = max(4.0, 0.45 * top)
-    marks = sorted([c for c in cand if c[1] >= thr])
-    # fill gaps of about 2x the usual spacing with the best weaker candidate
-    if len(marks) >= 3:
-        sp = np.median(np.diff([m[0] for m in marks]))
-        out = [marks[0]]
-        for m in marks[1:]:
-            g = m[0] - out[-1][0]
-            n = int(round(g / sp)) if g > 1.7 * sp else 1
-            for j in range(1, n):
-                exp = out[-1][0] + g * j / n
-                near = [c for c in cand if abs(c[0] - exp) < 0.2 * sp
-                        and c[1] >= 2.5]
-                if near:
-                    out.append(max(near, key=lambda c: c[1]))
-            out.append(m)
-        marks = sorted(out)
-    return marks
+    key = max(best, key=best.get)
+    chain = []
+    while key is not None:
+        chain.append(key)
+        key = back[key]
+    chain.reverse()
+    idx = [chain[0][0]] + [c[1] for c in chain]
+    ns = [0] + [c[2] for c in chain]
+    units = np.cumsum(ns)
+    return [(int(ys[i]), float(ss[i]), int(u)) for i, u in zip(idx, units)]
 
 
 def metres_from_marks(marks, L, spacing):
     """Raw-strip row -> metres, piecewise linear through the marks.
     Returns (pos, met) control points or None."""
-    ys_m = np.array([m[0] for m in marks], float)
-    if len(ys_m) < 3:
+    if len(marks) < 3:
         return None
-    gaps = np.diff(ys_m)
+    ys_m = np.array([m[0] for m in marks], float)
+    un = np.array([m[2] for m in marks], float)
+    p0 = (ys_m[1] - ys_m[0]) / (un[1] - un[0])     # px per unit at the start
+    p1 = (ys_m[-1] - ys_m[-2]) / (un[-1] - un[-2])  # and at the end
     pos = np.concatenate([[0.0], ys_m, [L - 1.0]])
-    met = np.concatenate([[-ys_m[0] / gaps[0]], np.arange(len(ys_m)),
-                          [len(ys_m) - 1 + (L - 1 - ys_m[-1]) / gaps[-1]]])
+    met = np.concatenate([[un[0] - ys_m[0] / p0], un,
+                          [un[-1] + (L - 1 - ys_m[-1]) / p1]])
     return pos, met * spacing
 
 
@@ -636,6 +698,9 @@ def build_parser():
                  ("time", "time, e.g. 09:40 (default: from the video file)"),
                  ("surveyor", "surveyor name(s)"), ("notes", "free text")):
         g.add_argument(f"--{k}", default="", help=h)
+    g.add_argument("--utc-offset", type=float, default=None,
+                   help="hours to add to the video's UTC recording time "
+                        "(e.g. 8 for Bali). Default: this computer's time zone")
     g.add_argument("--no-labels", action="store_true",
                    help="do not write labelled copies")
     return ap
@@ -679,7 +744,7 @@ def run(args, log=print, progress=None):
     # dive info: fill date/time from the video file when empty
     meta = {k: getattr(args, k, "") or "" for k in
             ("site", "transect", "depth", "date", "time", "surveyor", "notes")}
-    ct = mp4_creation_time(args.video)
+    ct = video_local_time(args.video, args.utc_offset)
     if ct is not None:
         ct = ct + dt.timedelta(seconds=args.start)
         if not meta["date"]:
@@ -696,15 +761,20 @@ def run(args, log=print, progress=None):
         cap.set(cv2.CAP_PROP_POS_FRAMES, a)
         idx = a
         while idx < b:
+            if (idx - a) % step != 0:
+                # skipped frame: grab only (no colour conversion, faster)
+                if not cap.grab():
+                    break
+                idx += 1
+                continue
             ok, fr = cap.read()
             if not ok:
                 break
-            if (idx - a) % step == 0:
-                if fscale != 1.0:
-                    fr = cv2.resize(fr, (Wp, Hp), interpolation=cv2.INTER_AREA)
-                if und is not None:
-                    fr = cv2.remap(fr, und[0], und[1], cv2.INTER_LINEAR)
-                yield idx, fr
+            if fscale != 1.0:
+                fr = cv2.resize(fr, (Wp, Hp), interpolation=cv2.INTER_AREA)
+            if und is not None:
+                fr = cv2.remap(fr, und[0], und[1], cv2.INTER_LINEAR)
+            yield idx, fr
             idx += 1
         cap.release()
 
@@ -719,7 +789,14 @@ def run(args, log=print, progress=None):
     # ---------------- pass 0: sample frames ----------------
     nsamp = 24
     sstep = max(1, (f1 - f0) // nsamp)
-    samples = [fr for _, fr in raw_frames(step=sstep)][:nsamp]
+    log("Reading sample frames ...")
+    samples = []
+    for j in range(nsamp):
+        a_ = f0 + j * sstep
+        if a_ >= f1:
+            break
+        for _, fr in raw_frames(step=1, a=a_, b=a_ + 1):
+            samples.append(fr)
     if len(samples) < 3:
         raise RuntimeError("Could not read frames from the video. If it is a "
                            "GoPro HEVC (H.265) file, see the README for "
@@ -775,6 +852,8 @@ def run(args, log=print, progress=None):
             angs.append(r[1])
         if len(ids) % 50 == 0:
             P(0.02 + 0.25 * len(ids) / nuse)
+        if len(ids) % max(1, nuse // 10) == 0:
+            log(f"  {len(ids)}/{nuse} frames ({time.time() - t0:.0f} s)")
     if len(ids) < 10:
         raise RuntimeError("Too few frames read from the video.")
     ids = np.array(ids)
@@ -837,6 +916,8 @@ def run(args, log=print, progress=None):
         k += 1
         if k % 50 == 0:
             P(0.27 + 0.35 * k / n_ids)
+        if k % max(1, n_ids // 10) == 0:
+            log(f"  {k}/{n_ids} frames ({time.time() - t0:.0f} s)")
     log(f"  done ({bad} frames used fallback matching)")
 
     if use_line:
@@ -918,6 +999,8 @@ def run(args, log=print, progress=None):
         k += 1
         if k % 50 == 0:
             P(0.62 + 0.3 * k / n_ids)
+        if k % max(1, n_ids // 10) == 0:
+            log(f"  {k}/{n_ids} frames ({time.time() - t0:.0f} s)")
 
     strip = np.zeros_like(acc, np.uint8)
     m = wsum > 1e-3
@@ -944,18 +1027,23 @@ def run(args, log=print, progress=None):
     if use_line and not args.no_scale and line_kind == "orange":
         marks = find_marks(strip, line_x, ppm_guess)
         if len(marks) >= 3:
-            sp = np.median(np.diff([m_[0] for m_ in marks]))
-            marks = find_marks(strip, line_x, sp)
+            sp = np.median(np.diff([m_[0] for m_ in marks]) /
+                           np.diff([m_[2] for m_ in marks]))
+            if not 0.67 < sp / ppm_guess < 1.5:  # first guess was far off
+                marks = find_marks(strip, line_x, sp)
         ys_m = np.array([m_[0] for m_ in marks], float)
-        log(f"  found {len(ys_m)} dark marks on the line")
+        nmiss = (marks[-1][2] - marks[0][2] + 1 - len(marks)) if marks else 0
+        log(f"  found {len(ys_m)} black marks on the line"
+            f"{f' ({nmiss} missed mark(s) bridged)' if nmiss else ''}")
         with open(os.path.join(out, f"{name}_marks.csv"), "w", newline="") as fh:
             w_ = csv.writer(fh)
-            w_.writerow(["mark", "position_px_raw_strip", "gap_px", "strength"])
-            for i, (y_, s_) in enumerate(marks):
+            w_.writerow(["mark", "metre", "position_px_raw_strip", "gap_px",
+                         "strength"])
+            for i, (y_, s_, u_) in enumerate(marks):
                 gap = "" if i == 0 else y_ - marks[i - 1][0]
-                w_.writerow([i, y_, gap, round(s_, 1)])
+                w_.writerow([i, u_ * args.mark_spacing, y_, gap, round(s_, 1)])
         if len(ys_m) >= 3:
-            gaps = np.diff(ys_m)
+            gaps = np.diff(ys_m) / np.diff([m_[2] for m_ in marks])
             med = np.median(gaps)
             log(f"  mark spacing px: {gaps.astype(int).tolist()}")
             if not np.all((gaps > 0.5 * med) & (gaps < 2.0 * med)):

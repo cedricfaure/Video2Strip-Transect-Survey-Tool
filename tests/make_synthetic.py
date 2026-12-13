@@ -71,12 +71,22 @@ def main():
     ap.add_argument("--torch", action="store_true")
     ap.add_argument("--length", type=float, default=7.0)
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--rocks", action="store_true",
+                    help="add dark rocks beside the line")
     a = ap.parse_args()
     rng = np.random.default_rng(a.seed)
     width_m = 2.4
     tex = seabed(a.length + 2, width_m, rng)
     cx = tex.shape[1] / 2
     x_of_y = lambda y: cx + 0.03 * PPM * np.sin(np.asarray(y) / PPM * 0.9)
+    if a.rocks:
+        # dark rocks and shadows right next to the line (false-mark bait)
+        for _ in range(int(a.length * 4)):
+            y = int(rng.uniform(0, tex.shape[0]))
+            side = rng.choice([-1, 1])
+            x = int(x_of_y(y) + side * rng.uniform(0.006, 0.02) * PPM)
+            cv2.circle(tex, (x, y), int(rng.uniform(0.01, 0.03) * PPM),
+                       (25, 30, 30), -1, cv2.LINE_AA)
     marks = draw_line(tex, a.line, x_of_y)
 
     W, H = 1280, 720

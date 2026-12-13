@@ -171,7 +171,7 @@ class App(tk.Tk):
         if not p:
             return
         self.v["video"].set(p)
-        ct = ts.mp4_creation_time(p)
+        ct = ts.video_local_time(p)
         if ct is not None:
             self.v["date"].set(ct.strftime("%Y-%m-%d"))
             self.v["time"].set(ct.strftime("%H:%M"))
