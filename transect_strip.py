@@ -1004,6 +1004,7 @@ def run(args, log=print, progress=None):
     log("Pass 1/3: finding the line in each frame ...")
     ids, xcs, angs = [], [], []
     last, since = None, 99   # follow the line from frame to frame
+    tape_px = []
     for idx, fr in read_frames():
         small = cv2.resize(fr, (ws, hs), interpolation=cv2.INTER_AREA)
         r = None
@@ -1015,6 +1016,15 @@ def run(args, log=print, progress=None):
                 r = detect_line(small, line_kind, thr_line)
             if r is not None:
                 last, since = (r[0], r[1]), 0
+                if args.color and line_kind == "white" and len(ids) % 3 == 0:
+                    # sample the tape itself for white balance
+                    yy = np.arange(4, hs - 4, 4)
+                    xx = np.round(r[0] + np.tan(r[1]) * (yy - hs / 2)).astype(int)
+                    okp = (xx >= 0) & (xx < ws)
+                    px = small[yy[okp], xx[okp]].astype(np.float32)
+                    if len(px) > 10:
+                        lum = px.sum(1)
+                        tape_px.append(px[lum >= np.median(lum)])
             else:
                 since += 1
         ids.append(idx)
@@ -1035,6 +1045,14 @@ def run(args, log=print, progress=None):
     angs = np.array(angs, float)
     found = np.isfinite(xcs).mean() if len(xcs) else 0
     log(f"  line found in {found*100:.0f}% of {len(ids)} frames")
+    if tape_px:
+        # the tape is white: make it neutral (on top of the grey-world gains)
+        tm = np.concatenate(tape_px).mean(0)
+        extra = np.clip(tm.mean() / np.maximum(tm, 1), 0.7, 1.4)
+        base_g = corr.gains if corr.gains is not None else np.ones(3, np.float32)
+        corr.gains = np.clip(base_g * extra, 0.5, 2.5).astype(np.float32)
+        log(f"  white balance on the tape: gains B,G,R = "
+            f"{', '.join(f'{g:.2f}' for g in corr.gains)}")
     use_line = not args.no_line and found >= 0.2
     if not use_line:
         if not args.no_line:
@@ -1133,6 +1151,10 @@ def run(args, log=print, progress=None):
         fixed += int(badm.sum())
     if fixed:
         log(f"  {fixed} jumpy motion values smoothed")
+    if images:
+        # photo-to-photo scale estimates are noisy and add up (the strip
+        # shrank); keep the scale constant, the metre scaling fixes it
+        LS[:] = 0
     for k in range(1, n_ids):
         S[k] = S[k - 1] * np.exp(LS[k])
         Y[k] = Y[k - 1] + S[k - 1] * Dy[k]
