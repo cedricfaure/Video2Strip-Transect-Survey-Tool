@@ -188,6 +188,75 @@ def detect_line(img_small, kind, min_contrast, prior=None):
     return m * (h / 2) + b, np.arctan(m), inl.sum() / len(np.arange(2, h - 2, 3))
 
 
+def straighten_on_line(strip, line_x, kind, ppm_guess, min_contrast, log,
+                       centres=None):
+    """Shift each row of the raw strip sideways so the line/tape is exactly
+    straight. Neighbouring photos that are a few cm out of line then join
+    on the tape without a step. Returns the corrected strip."""
+    L, Wd = strip.shape[:2]
+    search = int(max(20, 0.10 * ppm_guess))          # look +-10 cm
+    pad = 40
+    x0, x1 = max(0, line_x - search - pad), min(Wd, line_x + search + pad + 1)
+    score = line_score(strip[:, x0:x1], kind)
+    c = line_x - x0
+    a, b = max(0, c - search), min(score.shape[1], c + search + 1)
+    sub = score[:, a:b]
+    xs = sub.argmax(1).astype(float)
+    vals = sub[np.arange(L), xs.astype(int)]
+    i = xs.astype(int)
+    ok = (vals > min_contrast) & (i > 0) & (i < sub.shape[1] - 1)
+    # sub-pixel peak
+    r = np.where(ok)[0]
+    y0, y1, y2 = sub[r, i[r] - 1], sub[r, i[r]], sub[r, i[r] + 1]
+    xs[r] += 0.5 * (y0 - y2) / np.where(np.abs(y0 - 2 * y1 + y2) > 1e-6,
+                                        y0 - 2 * y1 + y2, -1e-6)
+    off = np.where(ok, xs + a - c, np.nan)
+    if np.isfinite(off).mean() < 0.3:
+        log(f"  line found on only {np.isfinite(off).mean()*100:.0f}% of the "
+            f"strip rows: not straightened")
+        return strip
+    # drop isolated wrong picks (coral edges): far from the running median
+    cm = ppm_guess / 100.0
+    med = median_filter1d(interp_nans(off), int(3 * cm) | 1)
+    off[np.abs(off - med) > max(3.0, 1.0 * cm)] = np.nan
+    cover = np.isfinite(off).mean()
+    if centres is not None and len(centres) > 1:
+        # each photo is moved as a whole: one sideways shift per photo
+        # (the median over the rows it supplies), so noise cannot bend it
+        centres = np.sort(np.asarray(centres, float))
+        cuts = np.concatenate([[0], (centres[1:] + centres[:-1]) / 2, [L]])
+        seg = np.full(len(centres), np.nan)
+        for j in range(len(centres)):
+            r0, r1 = int(max(0, cuts[j])), int(min(L, cuts[j + 1]))
+            v = off[r0:r1]
+            if r1 > r0 and np.isfinite(v).mean() >= 0.3:
+                seg[j] = np.nanmedian(v)
+        if np.isfinite(seg).sum() == 0:
+            log("  line not clear enough in any photo: not straightened")
+            return strip
+        seg = interp_nans(seg)
+        off = np.empty(L)
+        for j in range(len(centres)):
+            off[int(max(0, cuts[j])):int(min(L, cuts[j + 1]))] = seg[j]
+        off = smooth(off, max(3, int(1.0 * cm)) | 1)  # 1 cm ramp at joins
+    else:
+        off = interp_nans(off)
+        off = median_filter1d(off, int(0.5 * cm) | 1)
+        off = smooth(off, max(3, int(0.3 * cm)) | 1)
+    off = np.clip(off, -search, search)
+    log(f"  line straightened on {cover*100:.0f}% of rows (sideways "
+        f"corrections up to {np.percentile(np.abs(off), 99)/cm:.1f} cm)")
+    out = np.empty_like(strip)
+    cols = np.arange(Wd, dtype=np.float32)
+    for r0 in range(0, L, 8000):
+        r1 = min(L, r0 + 8000)
+        mapx = (cols[None, :] + off[r0:r1, None]).astype(np.float32)
+        mapy = np.repeat(np.arange(r1 - r0, dtype=np.float32)[:, None], Wd, 1)
+        out[r0:r1] = cv2.remap(strip[r0:r1], mapx, mapy, cv2.INTER_LINEAR,
+                               borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+    return out
+
+
 def rect_matrix(xc, ang, w, h):
     """2x3 matrix that rotates the frame about (xc, h/2) so the line is
     vertical and moves the line to x = w/2."""
@@ -276,6 +345,29 @@ def median_filter1d(x, win):
         return x
     p = win // 2
     return np.median(swv(np.pad(x, p, mode="edge"), win), 1)
+
+
+def steady_scale(ppm_rows, smooth_m=2.0, limit=0.25):
+    """Make a per-row px-per-metre profile change only gently: the diver's
+    height above the line changes slowly, so sudden scale changes are
+    measurement noise. Outliers are removed with a running median, the
+    profile is kept within +-limit of its median and smoothed over
+    smooth_m metres."""
+    v = interp_nans(np.asarray(ppm_rows, float))
+    if not np.isfinite(v).any():
+        return v
+    med = float(np.median(v))
+    n = len(v)
+    dec = max(1, int(med / 100))            # work on ~1 cm steps (faster)
+    idx = np.arange(0, n, dec)
+    # smooth metres per row (not px per metre): keeps the total length
+    w = 1.0 / v[idx]
+    win = max(3, int(smooth_m * med / dec))
+    w = median_filter1d(w, win // 2)
+    if limit is not None and limit > 0:
+        w = np.clip(w, 1 / (med * (1 + limit)), (1 + limit) / med)
+    w = smooth(smooth(w, win), win)         # twice: no corners
+    return 1.0 / np.interp(np.arange(n), idx, w)
 
 
 def interp_nans(v):
@@ -587,7 +679,7 @@ def tape_tick_ppm(strip, line_x, ppm_width):
 
 
 def metres_from_tape(widths, tape_mm, L, ppm_guess, tape_start, tape_end, log,
-                     strip=None, line_x=None):
+                     strip=None, line_x=None, smooth_m=2.0, limit=0.25):
     """Raw-strip row -> metres for a white tape. Uses the 1 cm graduations
     where they are readable, else the apparent tape width.
     Returns (pos, met, info, origin, sign) or None."""
@@ -621,6 +713,12 @@ def metres_from_tape(widths, tape_mm, L, ppm_guess, tape_start, tape_end, log,
         else:
             log("  1 cm graduations not readable: scale from tape width only "
                 "(less precise)")
+    raw_ppm = ppm_local
+    ppm_local = steady_scale(ppm_local, smooth_m, limit)
+    dev = np.abs(raw_ppm / ppm_local - 1)
+    log(f"  scale kept steady: within +-{limit*100:.0f}% of the median, "
+        f"changes spread over {smooth_m:g} m (largest local correction "
+        f"{np.percentile(dev, 99)*100:.0f}%)")
     met = np.concatenate([[0.0], np.cumsum(1.0 / ppm_local[:-1])])
     info["length_scaled_m"] = round(float(met[-1]), 2)
     if strip is not None and info.get("graduation_coverage", 0) >= 0.3:
@@ -655,7 +753,7 @@ def save_jpg(path, img, log, quality=92):
     return f if big > 65000 else 1.0
 
 
-def resample_strip(strip, line_x, pos, met, ppm):
+def resample_strip(strip, line_x, pos, met, ppm, smooth_m=2.0, limit=0.25):
     """Resample the vertical raw strip so 1 m = ppm px along and across the
     line. pos/met: monotone control points raw row -> metres.
     Returns (scaled_vertical, metre_at_row0)."""
@@ -665,8 +763,9 @@ def resample_strip(strip, line_x, pos, met, ppm):
     local = np.gradient(src_rows) * ppm  # raw px per metre for each out row
     med = np.median(local)
     local = np.clip(local, 0.3 * med, 3 * med)
-    # across the line, change the scale gradually (no width jumps at marks)
-    local = smooth(local, int(0.6 * ppm) | 1)
+    # across the line, change the scale gradually (no width jumps at marks,
+    # no bulges): same limits as along the line
+    local = steady_scale(local, smooth_m * ppm / med, limit)
     half_w = int(max(line_x, strip.shape[1] - line_x) * ppm / local.min())
     out_w = 2 * half_w
     u = (np.arange(out_w, dtype=np.float32) - half_w) / ppm
@@ -784,6 +883,12 @@ def build_parser():
                    help="do not use a line to straighten the strip")
     g.add_argument("--no-scale", "--no-marks", dest="no_scale",
                    action="store_true", help="skip the metre scaling")
+    g.add_argument("--scale-smooth", type=float, default=2.0,
+                   help="scale changes along the tape are spread over this "
+                        "many metres (default 2): no sudden stretching")
+    g.add_argument("--scale-limit", type=float, default=0.25,
+                   help="the local scale may differ from the median by at "
+                        "most this fraction (default 0.25 = 25%%)")
     g.add_argument("--ppm", type=int, default=1000,
                    help="pixels per metre of the scaled strip "
                         "(default 1000 = 1 mm per pixel)")
@@ -800,6 +905,17 @@ def build_parser():
     g.add_argument("--width", type=float, default=1.0,
                    help="fraction of frame width kept across the line "
                         "(default 1.0 = full width)")
+    g.add_argument("--crop", type=float, default=None,
+                   help="keep only this central fraction of each frame, along "
+                        "and across the line (the least distorted part). "
+                        "Default 0.6 for photos, 1.0 for video. Grows only "
+                        "where photos are too far apart to join")
+    g.add_argument("--straighten", dest="straighten", action="store_true",
+                   default=None,
+                   help="shift each row so the line is exactly straight; "
+                        "removes tape steps at photo joins (default: on for "
+                        "photos, off for video)")
+    g.add_argument("--no-straighten", dest="straighten", action="store_false")
     g.add_argument("--match-zone", type=float, default=0.4,
                    help="height of the central zone used to measure the "
                         "motion, as a fraction of the frame (default 0.4; "
@@ -1182,7 +1298,14 @@ def run(args, log=print, progress=None):
     # ---------------- pass 3: render ----------------
     log("Pass 3/3: building the strip ...")
     band_h = args.band * H
-    keepw = args.width * W
+    crop = (args.crop if args.crop is not None
+            else 0.6 if images and line_kind == "white" else 1.0)
+    crop = float(np.clip(crop, 0.1, 1.0))
+    keepw = min(args.width, crop) * W
+    if crop < 1:
+        log(f"  using the central {crop*100:.0f}% of each frame (less lens "
+            f"distortion at the joins)")
+    grown = 0
     # the cumulative scale can drift on long clips: keep it within reason
     Smed = np.median(S[use])
     Sc = np.clip(S, 0.6 * Smed, 1.6 * Smed)
@@ -1250,10 +1373,19 @@ def run(args, log=print, progress=None):
         i_ = np.searchsorted(use, k)
         nb = [Y[use[j]] - Y[use[j - 1]] for j in (i_, i_ + 1)
               if 0 < j < len(use)]
-        half = min(H * s / 2, max(band_h * s / 2, 0.75 * max(nb, default=0)))
+        gap = max(nb, default=0)
+        half = max(band_h * s / 2, 0.75 * gap)
+        if crop < 1:
+            # central part only, unless the next photo is too far away to
+            # meet it: then just enough to close the gap
+            need = 0.55 * gap
+            if need > crop * H * s / 2:
+                grown += 1
+            half = min(half, max(crop * H * s / 2, need))
+        half = min(H * s / 2, half)
         first, last = k == use[0], k == use[-1]
-        lo = H * s / 2 if first else half
-        hi = H * s / 2 if last else half
+        lo = H * s / 2 * crop if first else half
+        hi = H * s / 2 * crop if last else half
         r0 = max(0, int(np.floor(Y[k] - y_lo - lo)))
         r1 = min(ch, int(np.ceil(Y[k] - y_lo + hi)) + 1)
         if r1 <= r0:
@@ -1307,10 +1439,20 @@ def run(args, log=print, progress=None):
 
     while base[0] < ch:
         flush(base[0] + B)
+    if grown:
+        log(f"  {grown} frames were too far apart for the central "
+            f"{crop*100:.0f}%: more of the frame used there (shoot more often "
+            f"or swim slower)")
     rr = np.where(filled)[0]
     cc = np.where(colmask)[0]
     strip = strip[rr[0]:rr[-1] + 1, cc[0]:cc[-1] + 1]
     line_x = int(cw / 2 - cc[0])
+    straighten = (args.straighten if args.straighten is not None
+                  else bool(images) and line_kind == "white")
+    if use_line and straighten:
+        strip = straighten_on_line(strip, line_x, line_kind,
+                                   W * np.median(S[use]) / 1.6, thr_line, log,
+                                   Y[use] - y_lo - rr[0])
 
     results = {"line_type": line_kind, "outputs": {}}
     horiz = cv2.rotate(strip, cv2.ROTATE_90_COUNTERCLOCKWISE)
@@ -1363,7 +1505,8 @@ def run(args, log=print, progress=None):
     elif use_line and not args.no_scale and line_kind == "white":
         widths = tape_width_profile(strip, line_x, ppm_guess, args.tape_width)
         r = metres_from_tape(widths, args.tape_width, strip.shape[0], ppm_guess,
-                             args.tape_start, args.tape_end, log, strip, line_x)
+                             args.tape_start, args.tape_end, log, strip, line_x,
+                             args.scale_smooth, args.scale_limit)
         if r is not None:
             pos, met, info, m_origin, m_sign = r
             ctrl = (pos, met)
@@ -1392,7 +1535,8 @@ def run(args, log=print, progress=None):
     ppm_lab, m0_lab = None, 0.0
     if ctrl is not None:
         pos, met = ctrl
-        scaled, m0 = resample_strip(strip, line_x, pos, met, args.ppm)
+        scaled, m0 = resample_strip(strip, line_x, pos, met, args.ppm,
+                                    args.scale_smooth, args.scale_limit)
         sh = cv2.rotate(scaled, cv2.ROTATE_90_COUNTERCLOCKWISE)
         p_sc = os.path.join(out, f"{name}_strip_scaled.jpg")
         save_jpg(p_sc, sh, log)
@@ -1426,7 +1570,8 @@ def run(args, log=print, progress=None):
             "line_type": line_kind, "scale": scale_note,
             "settings": {k: getattr(args, k) for k in
                          ("start", "end", "step", "band", "width", "k1", "ppm",
-                          "max_width", "match_zone", "blend",
+                          "max_width", "match_zone", "blend", "crop", "straighten",
+                          "scale_smooth", "scale_limit",
                           "torch", "color", "tape_width", "tape_start",
                           "tape_end", "mark_spacing")},
             "results": {k: v for k, v in results.items() if k != "outputs"},

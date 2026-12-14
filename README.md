@@ -137,7 +137,9 @@ Photos are used in file-name order, every photo (start/end count photos). Each
 photo must overlap the next one by at least about a third along the line:
 swim slower, or take more photos per second, if the strip shows gaps or jumps.
 With photos, the line is followed from photo to photo, and only failed matches
-are repaired (big, uneven steps between photos are normal).
+are repaired (big, uneven steps between photos are normal). Only the central 60% of each
+photo is used (`--crop`), each photo is moved sideways so the tape runs
+straight across the joins, and the scale changes only gently along the strip.
 
 ### Drag and drop (Windows)
 
@@ -189,6 +191,10 @@ be read or only the tape width was used.
 | `--band 0.12` | 0.12 | Height of the central band taken from each frame. Smaller = less lens warping but more sensitive to bad frames. Larger = smoother, blurrier. |
 | `--step 2` | 2 | Use every 2nd frame. `1` = every frame (slower, a bit more precise). |
 | `--width 0.6` | 1.0 | Keep only the middle 60% across the line (narrower belt, less edge warping). |
+| `--crop 0.6` | 0.6 photos on white tape, else 1.0 | Use only the central part of each frame, along and across the line (least lens distortion). Grows only where photos are too far apart to meet. |
+| `--scale-limit 0.25` | 0.25 | The metre scale may vary at most ±25% along the strip. Stops the "balloon" stretching. |
+| `--scale-smooth 2` | 2 | Scale changes are spread over this many metres (the diver's height changes slowly). |
+| `--straighten` / `--no-straighten` | on for photos on white tape | Move each photo sideways so the tape is straight across every join. |
 | `--ppm 1000` | 1000 | Pixels per metre of the scaled strip. |
 | `--blend feather` | sharp | `sharp`: each row comes mostly from the nearest frame, so tall corals appear once. `feather`: smooth blend of many frames, softer seams but ghost copies over tall corals. |
 | `--match-zone 0.4` | 0.4 | Part of the frame (centre, fraction of height) used to measure the motion. Smaller follows the strip's own content better over rough reef; `1` = whole frame. |

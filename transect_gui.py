@@ -120,6 +120,10 @@ class App(tk.Tk):
         ttk.Checkbutton(f, text="Sharp seams (fewer ghost copies of tall corals)",
                         variable=self._var("sharp", True, tk.BooleanVar)).grid(
             row=7, column=0, columnspan=3, sticky="w", padx=8)
+        self._row(f, 8, "Central part kept", ttk.Entry(f, width=8, textvariable=self._var("crop")),
+                  "empty = auto (0.6 photos, 1 video)")
+        self._row(f, 9, "Max scale change", ttk.Entry(f, width=8, textvariable=self._var("scale_limit", "0.25")),
+                  "0.25 = +-25%, spread over 2 m")
 
         # --- dive info
         f = ttk.LabelFrame(root, text="4. Dive information (printed on the images)")
@@ -225,6 +229,10 @@ class App(tk.Tk):
         if self.v["color"].get():
             a.append("--color")
         a += ["--blend", "sharp" if self.v["sharp"].get() else "feather"]
+        if g("crop"):
+            a += ["--crop", g("crop")]
+        if g("scale_limit"):
+            a += ["--scale-limit", g("scale_limit")]
         for k in ("site", "transect", "depth", "date", "time", "surveyor", "notes"):
             if g(k):
                 a += [f"--{k}", g(k)]
