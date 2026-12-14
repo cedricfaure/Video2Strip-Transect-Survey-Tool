@@ -724,15 +724,22 @@ def tape_ends(widths, ppm_guess):
     before = (cs[r] - cs[lo]) / np.maximum(1, r - lo)
     after = (cs[hi] - cs[r]) / np.maximum(1, hi - r)
     room = (r - lo >= far // 2) & (hi - r >= far // 2)   # >= ~12 cm each side
-    # a real end: tape on most rows on one side, on few on the other
-    drop = np.where(room & (before > 0.7) & (after < 0.6), before - after, -1)
-    rise = np.where(room & (after > 0.7) & (before < 0.6), after - before, -1)
+    # search only near the strip ends (the spool and the end loop are in
+    # the first / last photos); a real end: solid tape on one side, clearly
+    # less on the other (stray hits on white coral can stay near 50%)
+    drop = np.where(room & (before > 0.8) & (after < 0.7 * before),
+                    before - after, -1)
+    rise = np.where(room & (after > 0.8) & (before < 0.7 * after),
+                    after - before, -1)
     r0, r1 = 0, L - 1
-    half = L // 2
-    if rise[:half].max() > 0.3:
-        r0 = int(np.argmax(rise[:half]))
-    if drop[half:].max() > 0.3:
-        r1 = int(half + np.argmax(drop[half:]))
+    n_end = min(L // 3, int(1.5 * ppm_guess))
+    n_start = min(L // 3, int(0.5 * ppm_guess))
+    if n_end > 0 and drop[L - n_end:].max() > 0.25:
+        r1 = int(L - n_end + np.argmax(drop[L - n_end:]))
+    if n_start > 0 and rise[:n_start].max() > 0.25:
+        r0 = int(np.argmax(rise[:n_start]))
+    if r1 - r0 < 0.7 * L:      # implausible: keep the strip edges
+        return 0, L - 1
     return r0, r1
 
 
