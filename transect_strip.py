@@ -202,6 +202,44 @@ def to3(M):
     return np.vstack([M, [0, 0, 1]])
 
 
+def register_sift(prev, cur, sift):
+    """Similarity transform cur -> prev with SIFT + ratio test; tolerant of
+    large shifts and lens distortion (photos 1 s apart)."""
+    k1, d1 = sift.detectAndCompute(prev, None)
+    k2, d2 = sift.detectAndCompute(cur, None)
+    if d1 is None or d2 is None or len(k1) < 10 or len(k2) < 10:
+        return None, 0
+    knn = cv2.BFMatcher(cv2.NORM_L2).knnMatch(d2, d1, k=2)
+    good = [m[0] for m in knn if len(m) == 2 and m[0].distance < 0.75 * m[1].distance]
+    if len(good) < 10:
+        return None, 0
+    p2 = np.float32([k2[m.queryIdx].pt for m in good])
+    p1 = np.float32([k1[m.trainIdx].pt for m in good])
+    M, inl = cv2.estimateAffinePartial2D(p2, p1, method=cv2.RANSAC,
+                                         ransacReprojThreshold=4.0,
+                                         maxIters=5000, confidence=0.995)
+    if M is None:
+        return None, 0
+    return M, int(inl.sum())
+
+
+def jpeg_time(path):
+    """Photo time from the EXIF date (camera clock), or None."""
+    import re
+    try:
+        with open(path, "rb") as f:
+            head = f.read(131072)
+    except OSError:
+        return None
+    m = re.search(rb"(20\d\d):(\d\d):(\d\d) (\d\d):(\d\d):(\d\d)", head)
+    if not m:
+        return None
+    try:
+        return dt.datetime(*[int(x) for x in m.groups()])
+    except ValueError:
+        return None
+
+
 def register(prev, cur, orb, bf, mask=None):
     """Similarity transform mapping cur -> prev. Returns (M 2x3, n_inliers).
     mask: only use features there (e.g. the central zone the strip uses)."""
@@ -301,7 +339,8 @@ def estimate_corrections(frames, flatfield, color, log):
             means.append(x.reshape(-1, 3).mean(0))
         m = np.mean(means, 0)
         gains = (m.mean() / np.maximum(m, 1)).astype(np.float32)
-        gains = np.clip(gains, 0.5, 3.0)  # do not blow up the red channel
+        # limit the boost: a strong red gain turns white tape and sand pink
+        gains = np.clip(gains, 0.6, 1.35)
         log(f"  colour correction gains B,G,R = "
             f"{', '.join(f'{g:.2f}' for g in gains)}")
     return Corrector(field, gains)
@@ -855,9 +894,11 @@ def run(args, log=print, progress=None):
     # dive info: fill date/time from the video file when empty
     meta = {k: getattr(args, k, "") or "" for k in
             ("site", "transect", "depth", "date", "time", "surveyor", "notes")}
-    ct = (None if images else video_local_time(args.video, args.utc_offset))
+    ct = (jpeg_time(images[f0]) if images
+          else video_local_time(args.video, args.utc_offset))
     if ct is not None:
-        ct = ct + dt.timedelta(seconds=args.start)
+        if not images:
+            ct = ct + dt.timedelta(seconds=args.start)
         if not meta["date"]:
             meta["date"] = ct.strftime("%Y-%m-%d")
         if not meta["time"]:
@@ -1011,6 +1052,7 @@ def run(args, log=print, progress=None):
     # ---------------- pass 2: registration ----------------
     log("Pass 2/3: registering consecutive frames ...")
     orb = cv2.ORB_create(nfeatures=3000, fastThreshold=10)
+    sift = cv2.SIFT_create(nfeatures=4000) if images else None
     bf = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=True)
     clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
     n_ids = len(ids)
@@ -1041,7 +1083,15 @@ def run(args, log=print, progress=None):
         g = clahe.apply(g)
         if prev is not None:
             ok = False
-            for msk in ((zmask, None) if args.match_zone < 1 else (None,)):
+            if images:
+                # photos: big steps and lens distortion -> SIFT, whole frame
+                M, n = register_sift(prev, g, sift)
+                ok = M is not None and n >= 15
+                if ok:
+                    s = np.hypot(M[0, 0], M[1, 0])
+                    ok = 0.8 < s < 1.25
+            for msk in (() if (images and ok) else
+                        (zmask, None) if args.match_zone < 1 else (None,)):
                 M, n = register(prev, g, orb, bf, msk)
                 ok = M is not None and n >= 25
                 if ok:
