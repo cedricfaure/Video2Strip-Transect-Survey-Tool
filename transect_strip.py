@@ -388,7 +388,9 @@ def steady_scale(ppm_rows, smooth_m=2.0, limit=0.25):
     if limit is not None and limit > 0:
         w = np.clip(w, 1 / (med * (1 + limit)), (1 + limit) / med)
     w = smooth(smooth(w, win), win)         # twice: no corners
-    return 1.0 / np.interp(np.arange(n), idx, w)
+    out = 1.0 / np.interp(np.arange(n), idx, w)
+    # keep the total length measured before steadying
+    return out * (np.sum(1.0 / out) / np.sum(1.0 / v))
 
 
 def interp_nans(v):
@@ -691,6 +693,11 @@ def tape_tick_ppm(strip, line_x, ppm_width):
     if len(vals) < 3:
         return out, 0.0
     centres, vals = np.array(centres), np.array(vals)
+    # a 2 cm or 5 mm pattern taken for 1 cm gives ~0.5x or ~2x: drop
+    # readings far from the typical one
+    good = np.abs(np.log(vals / np.median(vals))) < np.log(1.35)
+    if good.sum() >= 3:
+        centres, vals = centres[good], vals[good]
     vals = median_filter1d(vals, 5)
     cover = len(vals) * hop / L
     rows = np.arange(L)
@@ -933,9 +940,9 @@ def build_parser():
                         "where photos are too far apart to join")
     g.add_argument("--straighten", dest="straighten", action="store_true",
                    default=None,
-                   help="shift each row so the line is exactly straight; "
-                        "removes tape steps at photo joins (default: on for "
-                        "photos, off for video)")
+                   help="move each photo sideways so the line is straight "
+                        "(experimental; on real photos it made steps worse, "
+                        "default off)")
     g.add_argument("--no-straighten", dest="straighten", action="store_false")
     g.add_argument("--match-zone", type=float, default=0.4,
                    help="height of the central zone used to measure the "
@@ -1469,8 +1476,7 @@ def run(args, log=print, progress=None):
     cc = np.where(colmask)[0]
     strip = strip[rr[0]:rr[-1] + 1, cc[0]:cc[-1] + 1]
     line_x = int(cw / 2 - cc[0])
-    straighten = (args.straighten if args.straighten is not None
-                  else bool(images) and line_kind == "white")
+    straighten = bool(args.straighten)   # off unless asked
     if use_line and straighten:
         strip = straighten_on_line(strip, line_x, line_kind,
                                    W * np.median(S[use]) / 1.6, thr_line, log,
