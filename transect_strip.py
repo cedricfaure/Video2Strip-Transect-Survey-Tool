@@ -709,15 +709,30 @@ def tape_tick_ppm(strip, line_x, ppm_width):
 
 
 def tape_ends(widths, ppm_guess):
-    """First and last raw-strip rows where the tape is clearly present
-    (found on most rows over ~5 cm). None if not found."""
+    """Raw-strip rows where the tape starts and ends (e.g. at the spool and
+    at the tape's end loop). An end must have tape on most rows before it
+    and almost none over the next ~25 cm, so stray detections on white
+    coral after the end do not extend it. Strip edges when not found."""
     ok = np.isfinite(widths).astype(float)
+    L = len(ok)
     win = max(5, int(0.05 * ppm_guess))
-    dens = smooth(ok, win)
-    on = np.where(dens > 0.6)[0]
-    if len(on) == 0:
-        return None
-    return int(on[0]), int(on[-1])
+    far = max(win * 2, int(0.25 * ppm_guess))
+    cs = np.concatenate([[0.0], np.cumsum(ok)])
+    r = np.arange(L)
+    lo = np.clip(r - far, 0, L)
+    hi = np.clip(r + far, 0, L)
+    before = (cs[r] - cs[lo]) / np.maximum(1, r - lo)
+    after = (cs[hi] - cs[r]) / np.maximum(1, hi - r)
+    room = (r - lo >= far // 2) & (hi - r >= far // 2)   # >= ~12 cm each side
+    drop = np.where(room, before - after, -1)
+    rise = np.where(room, after - before, -1)
+    r0, r1 = 0, L - 1
+    half = L // 2
+    if rise[:half].max() > 0.3:
+        r0 = int(np.argmax(rise[:half]))
+    if drop[half:].max() > 0.3:
+        r1 = int(half + np.argmax(drop[half:]))
+    return r0, r1
 
 
 def metres_from_readings(widths, L, ppm_guess, tape_start, tape_end, log):
@@ -726,7 +741,7 @@ def metres_from_readings(widths, L, ppm_guess, tape_start, tape_end, log):
     The readings are placed where the tape starts and ends in the strip,
     e.g. at the spool and at the tape's end, when these are found."""
     ends = tape_ends(widths, ppm_guess)
-    margin = 0.02 * L
+    margin = max(5, 0.05 * ppm_guess)      # 5 cm
     r0, r1 = 0.0, L - 1.0
     where = "the strip ends"
     if ends is not None:
