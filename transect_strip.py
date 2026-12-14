@@ -724,8 +724,9 @@ def tape_ends(widths, ppm_guess):
     before = (cs[r] - cs[lo]) / np.maximum(1, r - lo)
     after = (cs[hi] - cs[r]) / np.maximum(1, hi - r)
     room = (r - lo >= far // 2) & (hi - r >= far // 2)   # >= ~12 cm each side
-    drop = np.where(room, before - after, -1)
-    rise = np.where(room, after - before, -1)
+    # a real end: tape on most rows on one side, on few on the other
+    drop = np.where(room & (before > 0.7) & (after < 0.6), before - after, -1)
+    rise = np.where(room & (after > 0.7) & (before < 0.6), after - before, -1)
     r0, r1 = 0, L - 1
     half = L // 2
     if rise[:half].max() > 0.3:
