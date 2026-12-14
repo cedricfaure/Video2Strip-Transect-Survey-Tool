@@ -65,9 +65,11 @@ class App(tk.Tk):
         f.grid(row=0, column=0, columnspan=2, **pad)
         f.columnconfigure(1, weight=1)
         e = ttk.Entry(f, textvariable=self._var("video"))
-        self._row(f, 0, "Video file", e)
-        ttk.Button(f, text="Browse...", command=self._pick_video).grid(
-            row=0, column=2, padx=6)
+        self._row(f, 0, "Video or photo folder", e)
+        bf = ttk.Frame(f)
+        bf.grid(row=0, column=2, padx=6)
+        ttk.Button(bf, text="Video...", command=self._pick_video).pack(side="left")
+        ttk.Button(bf, text="Photos...", command=self._pick_photos).pack(side="left")
         e = ttk.Entry(f, textvariable=self._var("out"))
         self._row(f, 1, "Output folder", e)
         ttk.Button(f, text="Browse...", command=self._pick_out).grid(
@@ -179,6 +181,11 @@ class App(tk.Tk):
             self.v["date"].set(ct.strftime("%Y-%m-%d"))
             self.v["time"].set(ct.strftime("%H:%M"))
 
+    def _pick_photos(self):
+        p = filedialog.askdirectory(title="Folder of transect photos (in order)")
+        if p:
+            self.v["video"].set(p)
+
     def _pick_out(self):
         p = filedialog.askdirectory(title="Output folder")
         if p:
@@ -197,7 +204,7 @@ class App(tk.Tk):
     def _argv(self):
         g = lambda k: str(self.v[k].get()).strip()
         if not g("video"):
-            raise ValueError("Choose a video file first.")
+            raise ValueError("Choose a video file or a photo folder first.")
         a = [g("video"), "--line", g("line"), "--step", g("step"),
              "--band", g("band"), "--width", g("width"),
              "--start", g("start") or "0"]

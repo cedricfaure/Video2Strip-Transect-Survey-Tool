@@ -40,6 +40,7 @@ import cv2
 import numpy as np
 
 LINE_TYPES = ("auto", "orange", "white")
+IMAGE_EXT = (".jpg", ".jpeg", ".png", ".tif", ".tiff")
 DEFAULT_CONTRAST = {"orange": 12.0, "white": 18.0}
 
 
@@ -320,7 +321,7 @@ def mark_score(strip, line_x, ppm_guess):
     v = cv2.cvtColor(col, cv2.COLOR_BGR2HSV)[:, :, 2].astype(np.float32)
     amax = a.max(1)
     # where the line is, row by row (smoothed long enough to bridge a mark)
-    xc = median_filter1d(a.argmax(1).astype(float), int(0.15 * ppm_guess) | 1)
+    xc = median_filter1d(a.argmax(1).astype(float), 5)  # follows seams
     xc = np.clip(np.round(xc).astype(int), 1, a.shape[1] - 2)
     rows = np.arange(len(xc))
     vline = (v[rows, xc - 1] + v[rows, xc] + v[rows, xc + 1]) / 3
@@ -718,7 +719,8 @@ def add_header(img, lines, ppm=None, m0=0.0, sign=1.0, max_text_h=None):
 def build_parser():
     ap = argparse.ArgumentParser(
         description="Build a strip mosaic from a downward GoPro transect video.")
-    ap.add_argument("video", help="input video (e.g. GX010252.MP4)")
+    ap.add_argument("video", help="input video (e.g. GX010252.MP4), or a "
+                    "folder of photos taken along the line (sorted by name)")
     ap.add_argument("-o", "--out", default=None,
                     help="output folder (default: next to the video)")
     g = ap.add_argument_group("line and scale")
@@ -800,26 +802,49 @@ def run(args, log=print, progress=None):
         if progress:
             progress(min(1.0, max(0.0, x)))
 
-    if not os.path.isfile(args.video):
+    images = None
+    if os.path.isdir(args.video):
+        # a folder of photos (e.g. GoPro burst / time-lapse): sorted by name
+        images = sorted(os.path.join(args.video, f) for f in os.listdir(args.video)
+                        if f.lower().endswith(IMAGE_EXT))
+        if len(images) < 3:
+            raise RuntimeError(f"Fewer than 3 photos found in {args.video}")
+    elif not os.path.isfile(args.video):
         raise RuntimeError(f"Video not found: {args.video}")
-    name = os.path.splitext(os.path.basename(args.video))[0]
-    out = args.out or os.path.join(os.path.dirname(os.path.abspath(args.video)),
-                                   name + "_mosaic")
+    name = os.path.splitext(os.path.basename(os.path.normpath(args.video)))[0]
+    out = args.out or os.path.join(
+        os.path.dirname(os.path.abspath(os.path.normpath(args.video))),
+        name + "_mosaic")
     os.makedirs(out, exist_ok=True)
 
-    cap = cv2.VideoCapture(args.video)
-    if not cap.isOpened():
-        raise RuntimeError("Could not open the video (codec not supported?). "
-                           "See the README for converting GoPro HEVC to H.264.")
-    fps = cap.get(cv2.CAP_PROP_FPS) or 30
-    nfr = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    W = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-    H = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    cap.release()
-    f0 = int(args.start * fps)
-    f1 = nfr if args.end is None else min(nfr, int(args.end * fps))
-    log(f"Video {W}x{H} @ {fps:.2f} fps, {nfr} frames; using {f0}-{f1} "
-        f"every {args.step}")
+    if images:
+        im0 = cv2.imread(images[0])
+        if im0 is None:
+            raise RuntimeError(f"Could not read {images[0]}")
+        H, W = im0.shape[:2]
+        fps, nfr = 1.0, len(images)
+        if args.step != 1:
+            log("  photos: using every photo (step 1)")
+            args.step = 1
+        f0 = min(nfr, int(args.start))
+        f1 = nfr if args.end is None else min(nfr, int(args.end))
+        log(f"Photos {W}x{H}, {nfr} files; using photos {f0 + 1}-{f1} "
+            f"(start/end count photos, not seconds)")
+    else:
+        cap = cv2.VideoCapture(args.video)
+        if not cap.isOpened():
+            raise RuntimeError("Could not open the video (codec not supported?). "
+                               "See the README for converting GoPro HEVC to "
+                               "H.264.")
+        fps = cap.get(cv2.CAP_PROP_FPS) or 30
+        nfr = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        W = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        H = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        cap.release()
+        f0 = int(args.start * fps)
+        f1 = nfr if args.end is None else min(nfr, int(args.end * fps))
+        log(f"Video {W}x{H} @ {fps:.2f} fps, {nfr} frames; using {f0}-{f1} "
+            f"every {args.step}")
     fscale = 1.0
     if args.max_width and W > args.max_width:
         fscale = args.max_width / W
@@ -830,7 +855,7 @@ def run(args, log=print, progress=None):
     # dive info: fill date/time from the video file when empty
     meta = {k: getattr(args, k, "") or "" for k in
             ("site", "transect", "depth", "date", "time", "surveyor", "notes")}
-    ct = video_local_time(args.video, args.utc_offset)
+    ct = (None if images else video_local_time(args.video, args.utc_offset))
     if ct is not None:
         ct = ct + dt.timedelta(seconds=args.start)
         if not meta["date"]:
@@ -842,7 +867,22 @@ def run(args, log=print, progress=None):
     corr = Corrector()
     rot = [False]  # rotate frames 90 deg (line across the frame)
 
+    def prep(fr):
+        if fr.shape[1] != Wp or fr.shape[0] != Hp:
+            fr = cv2.resize(fr, (Wp, Hp), interpolation=cv2.INTER_AREA)
+        if und is not None:
+            fr = cv2.remap(fr, und[0], und[1], cv2.INTER_LINEAR)
+        return fr
+
     def raw_frames(step=args.step, a=f0, b=f1):
+        if images:
+            for idx in range(a, b, step):
+                fr = cv2.imread(images[idx])
+                if fr is None:
+                    log(f"  could not read {images[idx]}, skipped")
+                    continue
+                yield idx, prep(fr)
+            return
         cap = cv2.VideoCapture(args.video)
         cap.set(cv2.CAP_PROP_POS_FRAMES, a)
         idx = a
@@ -856,11 +896,7 @@ def run(args, log=print, progress=None):
             ok, fr = cap.read()
             if not ok:
                 break
-            if fscale != 1.0:
-                fr = cv2.resize(fr, (Wp, Hp), interpolation=cv2.INTER_AREA)
-            if und is not None:
-                fr = cv2.remap(fr, und[0], und[1], cv2.INTER_LINEAR)
-            yield idx, fr
+            yield idx, prep(fr)
             idx += 1
         cap.release()
 
@@ -931,7 +967,8 @@ def run(args, log=print, progress=None):
         small = cv2.resize(fr, (ws, hs), interpolation=cv2.INTER_AREA)
         r = None
         if not args.no_line:
-            if line_kind == "white" and last is not None and since <= 15:
+            if ((line_kind == "white" or images) and last is not None
+                    and since <= 15):
                 r = detect_line(small, line_kind, thr_line, prior=last)
             else:
                 r = detect_line(small, line_kind, thr_line)
@@ -950,7 +987,7 @@ def run(args, log=print, progress=None):
             P(0.02 + 0.25 * len(ids) / nuse)
         if len(ids) % max(1, nuse // 10) == 0:
             log(f"  {len(ids)}/{nuse} frames ({time.time() - t0:.0f} s)")
-    if len(ids) < 10:
+    if len(ids) < 3:
         raise RuntimeError("Too few frames read from the video.")
     ids = np.array(ids)
     xcs = np.array(xcs, float)
@@ -1036,7 +1073,11 @@ def run(args, log=print, progress=None):
         med = median_filter1d(arr, win)
         dev = np.abs(arr - med)
         mad = median_filter1d(dev, 31) * 1.4826 + 1e-9
-        badm = ((dev > np.maximum(4 * mad, floor)) | fb)
+        floor_ = np.maximum(floor, 0.25 * np.abs(med)) if arr is not LS else floor
+        if images:  # photos: big, uneven steps are normal; fix fallbacks only
+            badm = fb.copy()
+        else:
+            badm = ((dev > np.maximum(4 * mad, floor_)) | fb)
         badm[0] = False
         arr[badm] = med[badm]
         fixed += int(badm.sum())
@@ -1132,7 +1173,12 @@ def run(args, log=print, progress=None):
                       [0, sgn * s, (Y[k] - y_lo) - sgn * s * H / 2],
                       [0, 0, 1]])
         T = A @ Rm
-        half = band_h * s / 2
+        # the band must at least bridge the gap to the neighbouring frames
+        # (photos taken 1 s apart can be far apart)
+        i_ = np.searchsorted(use, k)
+        nb = [Y[use[j]] - Y[use[j - 1]] for j in (i_, i_ + 1)
+              if 0 < j < len(use)]
+        half = min(H * s / 2, max(band_h * s / 2, 0.75 * max(nb, default=0)))
         first, last = k == use[0], k == use[-1]
         lo = H * s / 2 if first else half
         hi = H * s / 2 if last else half

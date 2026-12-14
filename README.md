@@ -123,6 +123,22 @@ Double-click `run_gui.bat` (Windows) or run `python transect_gui.py`.
 The window remembers your settings (except video, date, time and tape readings)
 for next time.
 
+### Photos instead of video
+
+The tool also takes a **folder of photos** taken along the line, for example
+GoPro burst or time-lapse at 1 photo per second. Pick the folder with
+**Photos...** in the window, or give the folder instead of a video:
+
+```
+python transect_strip.py "Photo transect\Test1" --line white --color
+```
+
+Photos are used in file-name order, every photo (start/end count photos). Each
+photo must overlap the next one by at least about a third along the line:
+swim slower, or take more photos per second, if the strip shows gaps or jumps.
+With photos, the line is followed from photo to photo, and only failed matches
+are repaired (big, uneven steps between photos are normal).
+
 ### Drag and drop (Windows)
 
 Drag the GoPro video onto `make_strip.bat`: it runs with default settings and
