@@ -731,13 +731,40 @@ def metres_from_tape(widths, tape_mm, L, ppm_guess, tape_start, tape_end, log,
         info["graduation_coverage"] = round(float(cover), 2)
         if cover >= 0.3:
             good = np.isfinite(tick)
-            # outside the graduation-measured part: width scale, corrected
-            # by the median ratio between the two methods
-            ratio = np.median(tick[good] / ppm_local[good])
-            fused = np.where(good, tick, ppm_local * ratio)
-            ppm_local = smooth(fused, win)
-            log(f"  1 cm graduations read on {cover*100:.0f}% of the strip "
-                f"(tape width was off by {(1/ratio-1)*100:+.0f}%)")
+            # where the reader disagrees with the tape width by more than
+            # 20% it has likely locked onto something else (e.g. the inch
+            # side of a flipped tape): use the tape width there
+            # (the tape width is noisy: compare with its 1 m trend)
+            ref = smooth(median_filter1d(ppm_local, int(med) | 1), int(med) | 1)
+            # allow a small error in --tape-width (+-10%), no more: an inch
+            # pattern reads 1.27x or 2.54x
+            r0 = float(np.clip(np.median(tick[good] / ref[good]), 0.9, 1.1))
+            agree = good.copy()
+            agree[good] = np.abs(np.log(tick[good] / (r0 * ref[good]))) < np.log(1.15)
+            n_off = int(good.sum() - agree.sum())
+            if agree.sum() < 0.1 * len(agree):
+                log("  1 cm graduations disagree with the tape width almost "
+                    "everywhere (misread ticks, or wrong --tape-width): scale "
+                    "from the tape width")
+                info["graduation_coverage"] = 0.0
+            else:
+                good = agree
+                ratio = np.median(tick[good] / ppm_local[good])
+                # rejected stretches: bridge from the good readings either
+                # side (the height changes slowly); width scale beyond them
+                gi = np.where(good)[0]
+                rows_ = np.arange(len(good))
+                fused = ppm_local * ratio
+                inside = (rows_ >= gi[0]) & (rows_ <= gi[-1])
+                fused[inside] = np.interp(rows_[inside], gi, tick[gi])
+                ppm_local = smooth(fused, win)
+                info["graduation_coverage"] = round(float(good.mean()), 2)
+                log(f"  1 cm graduations used on {good.mean()*100:.0f}% of "
+                    f"the strip (tape width was off by "
+                    f"{(1/ratio-1)*100:+.0f}%)"
+                    + (f"; {n_off*100/len(good):.0f}% of rows rejected "
+                       f"(disagreed with the tape width: misread ticks)"
+                       if n_off else ""))
         else:
             log("  1 cm graduations not readable: scale from tape width only "
                 "(less precise)")
