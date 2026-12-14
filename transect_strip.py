@@ -965,6 +965,18 @@ def add_header(img, lines, ppm=None, m0=0.0, sign=1.0, max_text_h=None):
 # ----------------------------------------------------------------------------
 # main processing
 # ----------------------------------------------------------------------------
+def tape_reading(text):
+    """A tape reading in metres. Plain numbers are metres; add ft (or ')
+    for a number read on the feet side of the tape, e.g. 49.2ft, and in
+    for inches, e.g. 590in."""
+    t = str(text).strip().lower().replace(" ", "").replace(",", ".")
+    for suf, f in (("ft", 0.3048), ("'", 0.3048), ("in", 0.0254),
+                   ('"', 0.0254), ("cm", 0.01), ("m", 1.0)):
+        if t.endswith(suf):
+            return float(t[:-len(suf)]) * f
+    return float(t)
+
+
 def build_parser():
     ap = argparse.ArgumentParser(
         description="Build a strip mosaic from a downward GoPro transect video.")
@@ -982,9 +994,10 @@ def build_parser():
     g.add_argument("--tape-width", type=float, default=13.0,
                    help="width of the white tape in mm (default 13). Measure "
                         "yours: the scale depends on it")
-    g.add_argument("--tape-start", type=float, default=None,
-                   help="tape reading (m) at the start of the strip, optional")
-    g.add_argument("--tape-end", type=float, default=None,
+    g.add_argument("--tape-start", type=tape_reading, default=None,
+                   help="tape reading at the start of the strip, in m; add ft for a "
+                        "number read on the feet side (e.g. 49.2ft)")
+    g.add_argument("--tape-end", type=tape_reading, default=None,
                    help="tape reading (m) at the end of the strip, optional; "
                         "with --tape-start it fixes the total length")
     g.add_argument("--line-contrast", type=float, default=None,

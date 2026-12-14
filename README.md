@@ -141,7 +141,8 @@ are repaired (big, uneven steps between photos are normal). Only the central 60%
 photo is used (`--crop`), and the scale changes only gently along the strip
 (the total length is kept). For a white tape, enter the tape
 readings at the start and end (`--tape-start 15 --tape-end 0`, or the two
-fields in the window): the scale then comes only from them, even along the
+fields in the window; the tape can twist to its feet side, so for a number
+read there type e.g. `49.2ft`): the scale then comes only from them, even along the
 strip, with the readings placed where the tape starts and ends in the strip.
 Without readings the scale from the 1 cm marks or tape width is only
 approximate (the tape twists, and the marks can be misread).

@@ -92,9 +92,9 @@ class App(tk.Tk):
         self.e_tw = ttk.Entry(f, width=8, textvariable=self._var("tape_width", "13"))
         self._row(f, r + 1, "Tape width (mm)", self.e_tw, "white tape")
         self.e_ts = ttk.Entry(f, width=8, textvariable=self._var("tape_start"))
-        self._row(f, r + 2, "Tape reading at start (m)", self.e_ts, "optional")
+        self._row(f, r + 2, "Tape reading at start", self.e_ts, "m, or e.g. 49ft if read on the feet side")
         self.e_te = ttk.Entry(f, width=8, textvariable=self._var("tape_end"))
-        self._row(f, r + 3, "Tape reading at end (m)", self.e_te, "optional")
+        self._row(f, r + 3, "Tape reading at end", self.e_te, "m, or e.g. 0 (tape end)")
 
         # --- lighting / frames
         f = ttk.LabelFrame(root, text="3. Lighting and frames")
