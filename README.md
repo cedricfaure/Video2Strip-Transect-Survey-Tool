@@ -123,6 +123,30 @@ Double-click `run_gui.bat` (Windows) or run `python transect_gui.py`.
 The window remembers your settings (except video, date, time and tape readings)
 for next time.
 
+### Photos instead of video
+
+The tool also takes a **folder of photos** taken along the line, for example
+GoPro burst or time-lapse at 1 photo per second. Pick the folder with
+**Photos...** in the window, or give the folder instead of a video:
+
+```
+python transect_strip.py "Photo transect\Test1" --line white --color
+```
+
+Photos are used in file-name order, every photo (start/end count photos). Each
+photo must overlap the next one by at least about a third along the line:
+swim slower, or take more photos per second, if the strip shows gaps or jumps.
+With photos, the line is followed from photo to photo, and only failed matches
+are repaired (big, uneven steps between photos are normal). Only the central 60% of each
+photo is used (`--crop`), and the scale changes only gently along the strip
+(the total length is kept). For a white tape, enter the tape
+readings at the start and end (`--tape-start 15 --tape-end 0`, or the two
+fields in the window; the tape can twist to its feet side, so for a number
+read there type e.g. `49.2ft`): the scale then comes only from them, even along the
+strip, with the readings placed where the tape starts and ends in the strip.
+Without readings the scale from the 1 cm marks or tape width is only
+approximate (the tape twists, and the marks can be misread).
+
 ### Drag and drop (Windows)
 
 Drag the GoPro video onto `make_strip.bat`: it runs with default settings and
@@ -173,6 +197,10 @@ be read or only the tape width was used.
 | `--band 0.12` | 0.12 | Height of the central band taken from each frame. Smaller = less lens warping but more sensitive to bad frames. Larger = smoother, blurrier. |
 | `--step 2` | 2 | Use every 2nd frame. `1` = every frame (slower, a bit more precise). |
 | `--width 0.6` | 1.0 | Keep only the middle 60% across the line (narrower belt, less edge warping). |
+| `--crop 0.6` | 0.6 photos on white tape, else 1.0 | Use only the central part of each frame, along and across the line (least lens distortion). Grows only where photos are too far apart to meet. |
+| `--scale-limit 0.25` | 0.25 | The metre scale may vary at most ±25% along the strip. Stops the "balloon" stretching. |
+| `--scale-smooth 2` | 2 | Scale changes are spread over this many metres (the diver's height changes slowly). |
+| `--straighten` | off | Experimental: move each photo sideways so the tape is straight. Made joins worse on real photos. |
 | `--ppm 1000` | 1000 | Pixels per metre of the scaled strip. |
 | `--blend feather` | sharp | `sharp`: each row comes mostly from the nearest frame, so tall corals appear once. `feather`: smooth blend of many frames, softer seams but ghost copies over tall corals. |
 | `--match-zone 0.4` | 0.4 | Part of the frame (centre, fraction of height) used to measure the motion. Smaller follows the strip's own content better over rough reef; `1` = whole frame. |

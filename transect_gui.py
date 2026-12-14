@@ -65,9 +65,11 @@ class App(tk.Tk):
         f.grid(row=0, column=0, columnspan=2, **pad)
         f.columnconfigure(1, weight=1)
         e = ttk.Entry(f, textvariable=self._var("video"))
-        self._row(f, 0, "Video file", e)
-        ttk.Button(f, text="Browse...", command=self._pick_video).grid(
-            row=0, column=2, padx=6)
+        self._row(f, 0, "Video or photo folder", e)
+        bf = ttk.Frame(f)
+        bf.grid(row=0, column=2, padx=6)
+        ttk.Button(bf, text="Video...", command=self._pick_video).pack(side="left")
+        ttk.Button(bf, text="Photos...", command=self._pick_photos).pack(side="left")
         e = ttk.Entry(f, textvariable=self._var("out"))
         self._row(f, 1, "Output folder", e)
         ttk.Button(f, text="Browse...", command=self._pick_out).grid(
@@ -90,9 +92,9 @@ class App(tk.Tk):
         self.e_tw = ttk.Entry(f, width=8, textvariable=self._var("tape_width", "13"))
         self._row(f, r + 1, "Tape width (mm)", self.e_tw, "white tape")
         self.e_ts = ttk.Entry(f, width=8, textvariable=self._var("tape_start"))
-        self._row(f, r + 2, "Tape reading at start (m)", self.e_ts, "optional")
+        self._row(f, r + 2, "Tape reading at start", self.e_ts, "m, or e.g. 49ft if read on the feet side")
         self.e_te = ttk.Entry(f, width=8, textvariable=self._var("tape_end"))
-        self._row(f, r + 3, "Tape reading at end (m)", self.e_te, "optional")
+        self._row(f, r + 3, "Tape reading at end", self.e_te, "m, or e.g. 0 (tape end)")
 
         # --- lighting / frames
         f = ttk.LabelFrame(root, text="3. Lighting and frames")
@@ -118,6 +120,10 @@ class App(tk.Tk):
         ttk.Checkbutton(f, text="Sharp seams (fewer ghost copies of tall corals)",
                         variable=self._var("sharp", True, tk.BooleanVar)).grid(
             row=7, column=0, columnspan=3, sticky="w", padx=8)
+        self._row(f, 8, "Central part kept", ttk.Entry(f, width=8, textvariable=self._var("crop")),
+                  "empty = auto (0.6 photos, 1 video)")
+        self._row(f, 9, "Max scale change", ttk.Entry(f, width=8, textvariable=self._var("scale_limit", "0.25")),
+                  "0.25 = +-25%, spread over 2 m")
 
         # --- dive info
         f = ttk.LabelFrame(root, text="4. Dive information (printed on the images)")
@@ -179,6 +185,11 @@ class App(tk.Tk):
             self.v["date"].set(ct.strftime("%Y-%m-%d"))
             self.v["time"].set(ct.strftime("%H:%M"))
 
+    def _pick_photos(self):
+        p = filedialog.askdirectory(title="Folder of transect photos (in order)")
+        if p:
+            self.v["video"].set(p)
+
     def _pick_out(self):
         p = filedialog.askdirectory(title="Output folder")
         if p:
@@ -197,7 +208,7 @@ class App(tk.Tk):
     def _argv(self):
         g = lambda k: str(self.v[k].get()).strip()
         if not g("video"):
-            raise ValueError("Choose a video file first.")
+            raise ValueError("Choose a video file or a photo folder first.")
         a = [g("video"), "--line", g("line"), "--step", g("step"),
              "--band", g("band"), "--width", g("width"),
              "--start", g("start") or "0"]
@@ -218,6 +229,10 @@ class App(tk.Tk):
         if self.v["color"].get():
             a.append("--color")
         a += ["--blend", "sharp" if self.v["sharp"].get() else "feather"]
+        if g("crop"):
+            a += ["--crop", g("crop")]
+        if g("scale_limit"):
+            a += ["--scale-limit", g("scale_limit")]
         for k in ("site", "transect", "depth", "date", "time", "surveyor", "notes"):
             if g(k):
                 a += [f"--{k}", g(k)]

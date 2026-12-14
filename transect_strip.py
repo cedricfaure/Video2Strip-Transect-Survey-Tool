@@ -40,6 +40,7 @@ import cv2
 import numpy as np
 
 LINE_TYPES = ("auto", "orange", "white")
+IMAGE_EXT = (".jpg", ".jpeg", ".png", ".tif", ".tiff")
 DEFAULT_CONTRAST = {"orange": 12.0, "white": 18.0}
 
 
@@ -187,6 +188,96 @@ def detect_line(img_small, kind, min_contrast, prior=None):
     return m * (h / 2) + b, np.arctan(m), inl.sum() / len(np.arange(2, h - 2, 3))
 
 
+def straighten_on_line(strip, line_x, kind, ppm_guess, min_contrast, log,
+                       centres=None):
+    """Shift each row of the raw strip sideways so the line/tape is exactly
+    straight. Neighbouring photos that are a few cm out of line then join
+    on the tape without a step. Returns the corrected strip."""
+    L, Wd = strip.shape[:2]
+    search = int(max(20, 0.10 * ppm_guess))          # look +-10 cm
+    pad = 40
+    x0, x1 = max(0, line_x - search - pad), min(Wd, line_x + search + pad + 1)
+    score = line_score(strip[:, x0:x1], kind)
+    c = line_x - x0
+    a, b = max(0, c - search), min(score.shape[1], c + search + 1)
+    sub = score[:, a:b]
+    xs = sub.argmax(1).astype(float)
+    vals = sub[np.arange(L), xs.astype(int)]
+    i = xs.astype(int)
+    ok = (vals > min_contrast) & (i > 0) & (i < sub.shape[1] - 1)
+    # sub-pixel peak
+    r = np.where(ok)[0]
+    y0, y1, y2 = sub[r, i[r] - 1], sub[r, i[r]], sub[r, i[r] + 1]
+    xs[r] += 0.5 * (y0 - y2) / np.where(np.abs(y0 - 2 * y1 + y2) > 1e-6,
+                                        y0 - 2 * y1 + y2, -1e-6)
+    off = np.where(ok, xs + a - c, np.nan)
+    if np.isfinite(off).mean() < 0.3:
+        log(f"  line found on only {np.isfinite(off).mean()*100:.0f}% of the "
+            f"strip rows: not straightened")
+        return strip
+    # drop isolated wrong picks (coral edges): far from the running median
+    cm = ppm_guess / 100.0
+    med = median_filter1d(interp_nans(off), int(3 * cm) | 1)
+    off[np.abs(off - med) > max(3.0, 1.0 * cm)] = np.nan
+    cover = np.isfinite(off).mean()
+    if centres is not None and len(centres) > 1:
+        # each photo is moved as a whole: one sideways shift per photo
+        # (the median over the rows it supplies), so noise cannot bend it
+        centres = np.sort(np.asarray(centres, float))
+        cuts = np.concatenate([[0], (centres[1:] + centres[:-1]) / 2, [L]])
+        # each photo is moved as a whole, but may be slightly turned: fit
+        # offset + tilt of the tape over the rows it supplies (robust), so
+        # noise cannot bend it and the tape ends meet at the joins
+        fits = [None] * len(centres)
+        for j in range(len(centres)):
+            r0, r1 = int(max(0, cuts[j])), int(min(L, cuts[j + 1]))
+            rr_ = np.arange(r0, r1)
+            v = off[r0:r1]
+            g = np.isfinite(v)
+            if r1 - r0 < 5 or g.mean() < 0.3:
+                continue
+            x_, y_ = rr_[g] - centres[j], v[g]
+            m_, b_ = 0.0, float(np.median(y_))
+            for _ in range(3):            # trimmed least squares
+                res = np.abs(y_ - (m_ * x_ + b_))
+                keep = res <= max(2.0, np.percentile(res, 70))
+                if keep.sum() < 5:
+                    break
+                m_, b_ = np.polyfit(x_[keep], y_[keep], 1)
+            m_ = float(np.clip(m_, -0.05, 0.05))   # at most ~3 degrees
+            fits[j] = (m_, b_)
+        if all(f_ is None for f_ in fits):
+            log("  line not clear enough in any photo: not straightened")
+            return strip
+        known = [j for j, f_ in enumerate(fits) if f_ is not None]
+        off = np.empty(L)
+        for j in range(len(centres)):
+            r0, r1 = int(max(0, cuts[j])), int(min(L, cuts[j + 1]))
+            if fits[j] is None:   # borrow the nearest photo's shift, no tilt
+                jn = min(known, key=lambda q: abs(q - j))
+                m_, b_ = 0.0, fits[jn][1]
+            else:
+                m_, b_ = fits[j]
+            off[r0:r1] = m_ * (np.arange(r0, r1) - centres[j]) + b_
+        off = smooth(off, max(3, int(1.0 * cm)) | 1)  # 1 cm ramp at joins
+    else:
+        off = interp_nans(off)
+        off = median_filter1d(off, int(0.5 * cm) | 1)
+        off = smooth(off, max(3, int(0.3 * cm)) | 1)
+    off = np.clip(off, -search, search)
+    log(f"  line straightened on {cover*100:.0f}% of rows (sideways "
+        f"corrections up to {np.percentile(np.abs(off), 99)/cm:.1f} cm)")
+    out = np.empty_like(strip)
+    cols = np.arange(Wd, dtype=np.float32)
+    for r0 in range(0, L, 8000):
+        r1 = min(L, r0 + 8000)
+        mapx = (cols[None, :] + off[r0:r1, None]).astype(np.float32)
+        mapy = np.repeat(np.arange(r1 - r0, dtype=np.float32)[:, None], Wd, 1)
+        out[r0:r1] = cv2.remap(strip[r0:r1], mapx, mapy, cv2.INTER_LINEAR,
+                               borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+    return out
+
+
 def rect_matrix(xc, ang, w, h):
     """2x3 matrix that rotates the frame about (xc, h/2) so the line is
     vertical and moves the line to x = w/2."""
@@ -199,6 +290,44 @@ def rect_matrix(xc, ang, w, h):
 
 def to3(M):
     return np.vstack([M, [0, 0, 1]])
+
+
+def register_sift(prev, cur, sift):
+    """Similarity transform cur -> prev with SIFT + ratio test; tolerant of
+    large shifts and lens distortion (photos 1 s apart)."""
+    k1, d1 = sift.detectAndCompute(prev, None)
+    k2, d2 = sift.detectAndCompute(cur, None)
+    if d1 is None or d2 is None or len(k1) < 10 or len(k2) < 10:
+        return None, 0
+    knn = cv2.BFMatcher(cv2.NORM_L2).knnMatch(d2, d1, k=2)
+    good = [m[0] for m in knn if len(m) == 2 and m[0].distance < 0.75 * m[1].distance]
+    if len(good) < 10:
+        return None, 0
+    p2 = np.float32([k2[m.queryIdx].pt for m in good])
+    p1 = np.float32([k1[m.trainIdx].pt for m in good])
+    M, inl = cv2.estimateAffinePartial2D(p2, p1, method=cv2.RANSAC,
+                                         ransacReprojThreshold=4.0,
+                                         maxIters=5000, confidence=0.995)
+    if M is None:
+        return None, 0
+    return M, int(inl.sum())
+
+
+def jpeg_time(path):
+    """Photo time from the EXIF date (camera clock), or None."""
+    import re
+    try:
+        with open(path, "rb") as f:
+            head = f.read(131072)
+    except OSError:
+        return None
+    m = re.search(rb"(20\d\d):(\d\d):(\d\d) (\d\d):(\d\d):(\d\d)", head)
+    if not m:
+        return None
+    try:
+        return dt.datetime(*[int(x) for x in m.groups()])
+    except ValueError:
+        return None
 
 
 def register(prev, cur, orb, bf, mask=None):
@@ -237,6 +366,31 @@ def median_filter1d(x, win):
         return x
     p = win // 2
     return np.median(swv(np.pad(x, p, mode="edge"), win), 1)
+
+
+def steady_scale(ppm_rows, smooth_m=2.0, limit=0.25):
+    """Make a per-row px-per-metre profile change only gently: the diver's
+    height above the line changes slowly, so sudden scale changes are
+    measurement noise. Outliers are removed with a running median, the
+    profile is kept within +-limit of its median and smoothed over
+    smooth_m metres."""
+    v = interp_nans(np.asarray(ppm_rows, float))
+    if not np.isfinite(v).any():
+        return v
+    med = float(np.median(v))
+    n = len(v)
+    dec = max(1, int(med / 100))            # work on ~1 cm steps (faster)
+    idx = np.arange(0, n, dec)
+    # smooth metres per row (not px per metre): keeps the total length
+    w = 1.0 / v[idx]
+    win = max(3, int(smooth_m * med / dec))
+    w = median_filter1d(w, win // 2)
+    if limit is not None and limit > 0:
+        w = np.clip(w, 1 / (med * (1 + limit)), (1 + limit) / med)
+    w = smooth(smooth(w, win), win)         # twice: no corners
+    out = 1.0 / np.interp(np.arange(n), idx, w)
+    # keep the total length measured before steadying
+    return out * (np.sum(1.0 / out) / np.sum(1.0 / v))
 
 
 def interp_nans(v):
@@ -300,7 +454,8 @@ def estimate_corrections(frames, flatfield, color, log):
             means.append(x.reshape(-1, 3).mean(0))
         m = np.mean(means, 0)
         gains = (m.mean() / np.maximum(m, 1)).astype(np.float32)
-        gains = np.clip(gains, 0.5, 3.0)  # do not blow up the red channel
+        # limit the boost: a strong red gain turns white tape and sand pink
+        gains = np.clip(gains, 0.6, 1.35)
         log(f"  colour correction gains B,G,R = "
             f"{', '.join(f'{g:.2f}' for g in gains)}")
     return Corrector(field, gains)
@@ -320,7 +475,7 @@ def mark_score(strip, line_x, ppm_guess):
     v = cv2.cvtColor(col, cv2.COLOR_BGR2HSV)[:, :, 2].astype(np.float32)
     amax = a.max(1)
     # where the line is, row by row (smoothed long enough to bridge a mark)
-    xc = median_filter1d(a.argmax(1).astype(float), int(0.15 * ppm_guess) | 1)
+    xc = median_filter1d(a.argmax(1).astype(float), 5)  # follows seams
     xc = np.clip(np.round(xc).astype(int), 1, a.shape[1] - 2)
     rows = np.arange(len(xc))
     vline = (v[rows, xc - 1] + v[rows, xc] + v[rows, xc + 1]) / 3
@@ -522,7 +677,9 @@ def tape_tick_ppm(strip, line_x, ppm_width):
         spec = np.abs(np.fft.rfft(seg * hann, nfft))
         f = np.fft.rfftfreq(nfft)            # cycles per px
         exp_period = np.nanmedian(ppm_width[a:a + win]) / 100.0   # px per cm
-        band = (f > 1 / (exp_period * 1.5)) & (f < 1 / (exp_period / 1.5))
+        # search close to the period the tape width predicts: a wider search
+        # locks onto 5 cm / 10 cm marks or digits on real tapes
+        band = (f > 1 / (exp_period * 1.2)) & (f < 1 / (exp_period / 1.2))
         if band.sum() < 3:
             continue
         idx = np.where(band)[0]
@@ -538,6 +695,11 @@ def tape_tick_ppm(strip, line_x, ppm_width):
     if len(vals) < 3:
         return out, 0.0
     centres, vals = np.array(centres), np.array(vals)
+    # a 2 cm or 5 mm pattern taken for 1 cm gives ~0.5x or ~2x: drop
+    # readings far from the typical one
+    good = np.abs(np.log(vals / np.median(vals))) < np.log(1.35)
+    if good.sum() >= 3:
+        centres, vals = centres[good], vals[good]
     vals = median_filter1d(vals, 5)
     cover = len(vals) * hop / L
     rows = np.arange(L)
@@ -546,11 +708,82 @@ def tape_tick_ppm(strip, line_x, ppm_width):
     return out, min(1.0, cover)
 
 
+def tape_ends(widths, ppm_guess):
+    """Raw-strip rows where the tape starts and ends (e.g. at the spool and
+    at the tape's end loop). An end must have tape on most rows before it
+    and almost none over the next ~25 cm, so stray detections on white
+    coral after the end do not extend it. Strip edges when not found."""
+    ok = np.isfinite(widths).astype(float)
+    L = len(ok)
+    win = max(5, int(0.05 * ppm_guess))
+    far = max(win * 2, int(0.25 * ppm_guess))
+    cs = np.concatenate([[0.0], np.cumsum(ok)])
+    r = np.arange(L)
+    lo = np.clip(r - far, 0, L)
+    hi = np.clip(r + far, 0, L)
+    before = (cs[r] - cs[lo]) / np.maximum(1, r - lo)
+    after = (cs[hi] - cs[r]) / np.maximum(1, hi - r)
+    room = (r - lo >= far // 2) & (hi - r >= far // 2)   # >= ~12 cm each side
+    # search only near the strip ends (the spool and the end loop are in
+    # the first / last photos); a real end: solid tape on one side, clearly
+    # less on the other (stray hits on white coral can stay near 50%)
+    drop = np.where(room & (before > 0.8) & (after < 0.7 * before),
+                    before - after, -1)
+    rise = np.where(room & (after > 0.8) & (before < 0.7 * after),
+                    after - before, -1)
+    r0, r1 = 0, L - 1
+    n_end = min(L // 3, int(1.5 * ppm_guess))
+    n_start = min(L // 3, int(0.5 * ppm_guess))
+    if n_end > 0 and drop[L - n_end:].max() > 0.25:
+        r1 = int(L - n_end + np.argmax(drop[L - n_end:]))
+    if n_start > 0 and rise[:n_start].max() > 0.25:
+        r0 = int(np.argmax(rise[:n_start]))
+    if r1 - r0 < 0.7 * L:      # implausible: keep the strip edges
+        return 0, L - 1
+    return r0, r1
+
+
+def metres_from_readings(widths, L, ppm_guess, tape_start, tape_end, log):
+    """Even scale set only by the two tape readings (the tape twists, so its
+    apparent width is no reference; the diver's height changes slowly).
+    The readings are placed where the tape starts and ends in the strip,
+    e.g. at the spool and at the tape's end, when these are found."""
+    ends = tape_ends(widths, ppm_guess)
+    margin = max(5, 0.05 * ppm_guess)      # 5 cm
+    r0, r1 = 0.0, L - 1.0
+    where = "the strip ends"
+    if ends is not None:
+        a, b = ends
+        # use a detected end only if the tape clearly stops inside the strip
+        if a > margin:
+            r0 = float(a)
+        if b < L - 1 - margin:
+            r1 = float(b)
+        if r0 > 0 or r1 < L - 1:
+            where = ("where the tape starts/ends in the strip "
+                     f"(rows {r0:.0f} and {r1:.0f} of {L})")
+    true_len = abs(tape_end - tape_start)
+    ppm = (r1 - r0) / true_len                    # raw px per metre
+    pos = np.arange(L, dtype=float)
+    met = (pos - r0) / ppm                         # metres from tape_start
+    log(f"  scale from the tape readings only ({tape_start:g} -> "
+        f"{tape_end:g} m, placed at {where}): even scale, "
+        f"{ppm:.0f} raw px per metre")
+    info = {"scale_source": "tape readings",
+            "reading_rows": [round(r0), round(r1)],
+            "length_scaled_m": round(float(met[-1] - met[0]), 2)}
+    sign = -1.0 if tape_end < tape_start else 1.0
+    return pos, met, info, float(tape_start), sign
+
+
 def metres_from_tape(widths, tape_mm, L, ppm_guess, tape_start, tape_end, log,
-                     strip=None, line_x=None):
+                     strip=None, line_x=None, smooth_m=2.0, limit=0.25):
     """Raw-strip row -> metres for a white tape. Uses the 1 cm graduations
     where they are readable, else the apparent tape width.
     Returns (pos, met, info, origin, sign) or None."""
+    if tape_start is not None and tape_end is not None and tape_start != tape_end:
+        return metres_from_readings(widths, L, ppm_guess, tape_start,
+                                    tape_end, log)
     ok = np.isfinite(widths)
     if ok.mean() < 0.3:
         log(f"  tape width measured on only {ok.mean()*100:.0f}% of the strip")
@@ -571,16 +804,55 @@ def metres_from_tape(widths, tape_mm, L, ppm_guess, tape_start, tape_end, log,
         info["graduation_coverage"] = round(float(cover), 2)
         if cover >= 0.3:
             good = np.isfinite(tick)
-            # outside the graduation-measured part: width scale, corrected
-            # by the median ratio between the two methods
-            ratio = np.median(tick[good] / ppm_local[good])
-            fused = np.where(good, tick, ppm_local * ratio)
-            ppm_local = smooth(fused, win)
-            log(f"  1 cm graduations read on {cover*100:.0f}% of the strip "
-                f"(tape width was off by {(1/ratio-1)*100:+.0f}%)")
+            # where the reader disagrees with the tape width by more than
+            # 20% it has likely locked onto something else (e.g. the inch
+            # side of a flipped tape): use the tape width there
+            # (the tape width is noisy: compare with its 1 m trend)
+            ref = smooth(median_filter1d(ppm_local, int(med) | 1), int(med) | 1)
+            # allow a small error in --tape-width (+-10%), no more: an inch
+            # pattern reads 1.27x or 2.54x
+            r0 = float(np.clip(np.median(tick[good] / ref[good]), 0.9, 1.1))
+            agree = good.copy()
+            agree[good] = np.abs(np.log(tick[good] / (r0 * ref[good]))) < np.log(1.15)
+            n_off = int(good.sum() - agree.sum())
+            ratio_all = float(np.median(tick[good] / ref[good]))
+            if agree.sum() < 0.1 * len(agree) or abs(np.log(ratio_all)) > np.log(1.1):
+                log(f"  1 cm graduations disagree with the tape width "
+                    f"(x{ratio_all:.2f} on average: misread ticks, or wrong "
+                    f"--tape-width): scale from the tape width only")
+                info["graduation_coverage"] = 0.0
+            else:
+                good = agree
+                ratio = np.median(tick[good] / ppm_local[good])
+                # rejected stretches: short ones bridged from the good
+                # readings either side, long ones from the tape width
+                rows_ = np.arange(len(good))
+                fused = ppm_local * ratio
+                gi = np.where(good)[0]
+                fused[gi] = tick[gi]
+                gaps = np.diff(gi)
+                for g0, gl in zip(gi[:-1][gaps > 1], gaps[gaps > 1]):
+                    if gl < 0.5 * med:
+                        a_, b_ = g0, g0 + gl
+                        fused[a_:b_ + 1] = np.interp(rows_[a_:b_ + 1], [a_, b_],
+                                                     [tick[a_], tick[b_]])
+                ppm_local = smooth(fused, win)
+                info["graduation_coverage"] = round(float(good.mean()), 2)
+                log(f"  1 cm graduations used on {good.mean()*100:.0f}% of "
+                    f"the strip (tape width was off by "
+                    f"{(1/ratio-1)*100:+.0f}%)"
+                    + (f"; {n_off*100/len(good):.0f}% of rows rejected "
+                       f"(disagreed with the tape width: misread ticks)"
+                       if n_off else ""))
         else:
             log("  1 cm graduations not readable: scale from tape width only "
                 "(less precise)")
+    raw_ppm = ppm_local
+    ppm_local = steady_scale(ppm_local, smooth_m, limit)
+    dev = np.abs(raw_ppm / ppm_local - 1)
+    log(f"  scale kept steady: within +-{limit*100:.0f}% of the median, "
+        f"changes spread over {smooth_m:g} m (largest local correction "
+        f"{np.percentile(dev, 99)*100:.0f}%)")
     met = np.concatenate([[0.0], np.cumsum(1.0 / ppm_local[:-1])])
     info["length_scaled_m"] = round(float(met[-1]), 2)
     if strip is not None and info.get("graduation_coverage", 0) >= 0.3:
@@ -615,7 +887,7 @@ def save_jpg(path, img, log, quality=92):
     return f if big > 65000 else 1.0
 
 
-def resample_strip(strip, line_x, pos, met, ppm):
+def resample_strip(strip, line_x, pos, met, ppm, smooth_m=2.0, limit=0.25):
     """Resample the vertical raw strip so 1 m = ppm px along and across the
     line. pos/met: monotone control points raw row -> metres.
     Returns (scaled_vertical, metre_at_row0)."""
@@ -625,8 +897,9 @@ def resample_strip(strip, line_x, pos, met, ppm):
     local = np.gradient(src_rows) * ppm  # raw px per metre for each out row
     med = np.median(local)
     local = np.clip(local, 0.3 * med, 3 * med)
-    # across the line, change the scale gradually (no width jumps at marks)
-    local = smooth(local, int(0.6 * ppm) | 1)
+    # across the line, change the scale gradually (no width jumps at marks,
+    # no bulges): same limits as along the line
+    local = steady_scale(local, smooth_m * ppm / med, limit)
     half_w = int(max(line_x, strip.shape[1] - line_x) * ppm / local.min())
     out_w = 2 * half_w
     u = (np.arange(out_w, dtype=np.float32) - half_w) / ppm
@@ -715,10 +988,23 @@ def add_header(img, lines, ppm=None, m0=0.0, sign=1.0, max_text_h=None):
 # ----------------------------------------------------------------------------
 # main processing
 # ----------------------------------------------------------------------------
+def tape_reading(text):
+    """A tape reading in metres. Plain numbers are metres; add ft (or ')
+    for a number read on the feet side of the tape, e.g. 49.2ft, and in
+    for inches, e.g. 590in."""
+    t = str(text).strip().lower().replace(" ", "").replace(",", ".")
+    for suf, f in (("ft", 0.3048), ("'", 0.3048), ("in", 0.0254),
+                   ('"', 0.0254), ("cm", 0.01), ("m", 1.0)):
+        if t.endswith(suf):
+            return float(t[:-len(suf)]) * f
+    return float(t)
+
+
 def build_parser():
     ap = argparse.ArgumentParser(
         description="Build a strip mosaic from a downward GoPro transect video.")
-    ap.add_argument("video", help="input video (e.g. GX010252.MP4)")
+    ap.add_argument("video", help="input video (e.g. GX010252.MP4), or a "
+                    "folder of photos taken along the line (sorted by name)")
     ap.add_argument("-o", "--out", default=None,
                     help="output folder (default: next to the video)")
     g = ap.add_argument_group("line and scale")
@@ -731,9 +1017,10 @@ def build_parser():
     g.add_argument("--tape-width", type=float, default=13.0,
                    help="width of the white tape in mm (default 13). Measure "
                         "yours: the scale depends on it")
-    g.add_argument("--tape-start", type=float, default=None,
-                   help="tape reading (m) at the start of the strip, optional")
-    g.add_argument("--tape-end", type=float, default=None,
+    g.add_argument("--tape-start", type=tape_reading, default=None,
+                   help="tape reading at the start of the strip, in m; add ft for a "
+                        "number read on the feet side (e.g. 49.2ft)")
+    g.add_argument("--tape-end", type=tape_reading, default=None,
                    help="tape reading (m) at the end of the strip, optional; "
                         "with --tape-start it fixes the total length")
     g.add_argument("--line-contrast", type=float, default=None,
@@ -743,6 +1030,12 @@ def build_parser():
                    help="do not use a line to straighten the strip")
     g.add_argument("--no-scale", "--no-marks", dest="no_scale",
                    action="store_true", help="skip the metre scaling")
+    g.add_argument("--scale-smooth", type=float, default=2.0,
+                   help="scale changes along the tape are spread over this "
+                        "many metres (default 2): no sudden stretching")
+    g.add_argument("--scale-limit", type=float, default=0.25,
+                   help="the local scale may differ from the median by at "
+                        "most this fraction (default 0.25 = 25%%)")
     g.add_argument("--ppm", type=int, default=1000,
                    help="pixels per metre of the scaled strip "
                         "(default 1000 = 1 mm per pixel)")
@@ -759,6 +1052,17 @@ def build_parser():
     g.add_argument("--width", type=float, default=1.0,
                    help="fraction of frame width kept across the line "
                         "(default 1.0 = full width)")
+    g.add_argument("--crop", type=float, default=None,
+                   help="keep only this central fraction of each frame, along "
+                        "and across the line (the least distorted part). "
+                        "Default 0.6 for photos, 1.0 for video. Grows only "
+                        "where photos are too far apart to join")
+    g.add_argument("--straighten", dest="straighten", action="store_true",
+                   default=None,
+                   help="move each photo sideways so the line is straight "
+                        "(experimental; on real photos it made steps worse, "
+                        "default off)")
+    g.add_argument("--no-straighten", dest="straighten", action="store_false")
     g.add_argument("--match-zone", type=float, default=0.4,
                    help="height of the central zone used to measure the "
                         "motion, as a fraction of the frame (default 0.4; "
@@ -800,26 +1104,49 @@ def run(args, log=print, progress=None):
         if progress:
             progress(min(1.0, max(0.0, x)))
 
-    if not os.path.isfile(args.video):
+    images = None
+    if os.path.isdir(args.video):
+        # a folder of photos (e.g. GoPro burst / time-lapse): sorted by name
+        images = sorted(os.path.join(args.video, f) for f in os.listdir(args.video)
+                        if f.lower().endswith(IMAGE_EXT))
+        if len(images) < 3:
+            raise RuntimeError(f"Fewer than 3 photos found in {args.video}")
+    elif not os.path.isfile(args.video):
         raise RuntimeError(f"Video not found: {args.video}")
-    name = os.path.splitext(os.path.basename(args.video))[0]
-    out = args.out or os.path.join(os.path.dirname(os.path.abspath(args.video)),
-                                   name + "_mosaic")
+    name = os.path.splitext(os.path.basename(os.path.normpath(args.video)))[0]
+    out = args.out or os.path.join(
+        os.path.dirname(os.path.abspath(os.path.normpath(args.video))),
+        name + "_mosaic")
     os.makedirs(out, exist_ok=True)
 
-    cap = cv2.VideoCapture(args.video)
-    if not cap.isOpened():
-        raise RuntimeError("Could not open the video (codec not supported?). "
-                           "See the README for converting GoPro HEVC to H.264.")
-    fps = cap.get(cv2.CAP_PROP_FPS) or 30
-    nfr = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    W = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-    H = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    cap.release()
-    f0 = int(args.start * fps)
-    f1 = nfr if args.end is None else min(nfr, int(args.end * fps))
-    log(f"Video {W}x{H} @ {fps:.2f} fps, {nfr} frames; using {f0}-{f1} "
-        f"every {args.step}")
+    if images:
+        im0 = cv2.imread(images[0])
+        if im0 is None:
+            raise RuntimeError(f"Could not read {images[0]}")
+        H, W = im0.shape[:2]
+        fps, nfr = 1.0, len(images)
+        if args.step != 1:
+            log("  photos: using every photo (step 1)")
+            args.step = 1
+        f0 = min(nfr, int(args.start))
+        f1 = nfr if args.end is None else min(nfr, int(args.end))
+        log(f"Photos {W}x{H}, {nfr} files; using photos {f0 + 1}-{f1} "
+            f"(start/end count photos, not seconds)")
+    else:
+        cap = cv2.VideoCapture(args.video)
+        if not cap.isOpened():
+            raise RuntimeError("Could not open the video (codec not supported?). "
+                               "See the README for converting GoPro HEVC to "
+                               "H.264.")
+        fps = cap.get(cv2.CAP_PROP_FPS) or 30
+        nfr = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        W = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        H = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        cap.release()
+        f0 = int(args.start * fps)
+        f1 = nfr if args.end is None else min(nfr, int(args.end * fps))
+        log(f"Video {W}x{H} @ {fps:.2f} fps, {nfr} frames; using {f0}-{f1} "
+            f"every {args.step}")
     fscale = 1.0
     if args.max_width and W > args.max_width:
         fscale = args.max_width / W
@@ -830,9 +1157,11 @@ def run(args, log=print, progress=None):
     # dive info: fill date/time from the video file when empty
     meta = {k: getattr(args, k, "") or "" for k in
             ("site", "transect", "depth", "date", "time", "surveyor", "notes")}
-    ct = video_local_time(args.video, args.utc_offset)
+    ct = (jpeg_time(images[f0]) if images
+          else video_local_time(args.video, args.utc_offset))
     if ct is not None:
-        ct = ct + dt.timedelta(seconds=args.start)
+        if not images:
+            ct = ct + dt.timedelta(seconds=args.start)
         if not meta["date"]:
             meta["date"] = ct.strftime("%Y-%m-%d")
         if not meta["time"]:
@@ -842,7 +1171,22 @@ def run(args, log=print, progress=None):
     corr = Corrector()
     rot = [False]  # rotate frames 90 deg (line across the frame)
 
+    def prep(fr):
+        if fr.shape[1] != Wp or fr.shape[0] != Hp:
+            fr = cv2.resize(fr, (Wp, Hp), interpolation=cv2.INTER_AREA)
+        if und is not None:
+            fr = cv2.remap(fr, und[0], und[1], cv2.INTER_LINEAR)
+        return fr
+
     def raw_frames(step=args.step, a=f0, b=f1):
+        if images:
+            for idx in range(a, b, step):
+                fr = cv2.imread(images[idx])
+                if fr is None:
+                    log(f"  could not read {images[idx]}, skipped")
+                    continue
+                yield idx, prep(fr)
+            return
         cap = cv2.VideoCapture(args.video)
         cap.set(cv2.CAP_PROP_POS_FRAMES, a)
         idx = a
@@ -856,11 +1200,7 @@ def run(args, log=print, progress=None):
             ok, fr = cap.read()
             if not ok:
                 break
-            if fscale != 1.0:
-                fr = cv2.resize(fr, (Wp, Hp), interpolation=cv2.INTER_AREA)
-            if und is not None:
-                fr = cv2.remap(fr, und[0], und[1], cv2.INTER_LINEAR)
-            yield idx, fr
+            yield idx, prep(fr)
             idx += 1
         cap.release()
 
@@ -927,16 +1267,27 @@ def run(args, log=print, progress=None):
     log("Pass 1/3: finding the line in each frame ...")
     ids, xcs, angs = [], [], []
     last, since = None, 99   # follow the line from frame to frame
+    tape_px = []
     for idx, fr in read_frames():
         small = cv2.resize(fr, (ws, hs), interpolation=cv2.INTER_AREA)
         r = None
         if not args.no_line:
-            if line_kind == "white" and last is not None and since <= 15:
+            if ((line_kind == "white" or images) and last is not None
+                    and since <= 15):
                 r = detect_line(small, line_kind, thr_line, prior=last)
             else:
                 r = detect_line(small, line_kind, thr_line)
             if r is not None:
                 last, since = (r[0], r[1]), 0
+                if args.color and line_kind == "white" and len(ids) % 3 == 0:
+                    # sample the tape itself for white balance
+                    yy = np.arange(4, hs - 4, 4)
+                    xx = np.round(r[0] + np.tan(r[1]) * (yy - hs / 2)).astype(int)
+                    okp = (xx >= 0) & (xx < ws)
+                    px = small[yy[okp], xx[okp]].astype(np.float32)
+                    if len(px) > 10:
+                        lum = px.sum(1)
+                        tape_px.append(px[lum >= np.median(lum)])
             else:
                 since += 1
         ids.append(idx)
@@ -950,13 +1301,21 @@ def run(args, log=print, progress=None):
             P(0.02 + 0.25 * len(ids) / nuse)
         if len(ids) % max(1, nuse // 10) == 0:
             log(f"  {len(ids)}/{nuse} frames ({time.time() - t0:.0f} s)")
-    if len(ids) < 10:
+    if len(ids) < 3:
         raise RuntimeError("Too few frames read from the video.")
     ids = np.array(ids)
     xcs = np.array(xcs, float)
     angs = np.array(angs, float)
     found = np.isfinite(xcs).mean() if len(xcs) else 0
     log(f"  line found in {found*100:.0f}% of {len(ids)} frames")
+    if tape_px:
+        # the tape is white: make it neutral (on top of the grey-world gains)
+        tm = np.concatenate(tape_px).mean(0)
+        extra = np.clip(tm.mean() / np.maximum(tm, 1), 0.7, 1.4)
+        base_g = corr.gains if corr.gains is not None else np.ones(3, np.float32)
+        corr.gains = np.clip(base_g * extra, 0.5, 2.5).astype(np.float32)
+        log(f"  white balance on the tape: gains B,G,R = "
+            f"{', '.join(f'{g:.2f}' for g in corr.gains)}")
     use_line = not args.no_line and found >= 0.2
     if not use_line:
         if not args.no_line:
@@ -974,6 +1333,7 @@ def run(args, log=print, progress=None):
     # ---------------- pass 2: registration ----------------
     log("Pass 2/3: registering consecutive frames ...")
     orb = cv2.ORB_create(nfeatures=3000, fastThreshold=10)
+    sift = cv2.SIFT_create(nfeatures=4000) if images else None
     bf = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=True)
     clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
     n_ids = len(ids)
@@ -1004,7 +1364,15 @@ def run(args, log=print, progress=None):
         g = clahe.apply(g)
         if prev is not None:
             ok = False
-            for msk in ((zmask, None) if args.match_zone < 1 else (None,)):
+            if images:
+                # photos: big steps and lens distortion -> SIFT, whole frame
+                M, n = register_sift(prev, g, sift)
+                ok = M is not None and n >= 15
+                if ok:
+                    s = np.hypot(M[0, 0], M[1, 0])
+                    ok = 0.8 < s < 1.25
+            for msk in (() if (images and ok) else
+                        (zmask, None) if args.match_zone < 1 else (None,)):
                 M, n = register(prev, g, orb, bf, msk)
                 ok = M is not None and n >= 25
                 if ok:
@@ -1036,12 +1404,20 @@ def run(args, log=print, progress=None):
         med = median_filter1d(arr, win)
         dev = np.abs(arr - med)
         mad = median_filter1d(dev, 31) * 1.4826 + 1e-9
-        badm = ((dev > np.maximum(4 * mad, floor)) | fb)
+        floor_ = np.maximum(floor, 0.25 * np.abs(med)) if arr is not LS else floor
+        if images:  # photos: big, uneven steps are normal; fix fallbacks only
+            badm = fb.copy()
+        else:
+            badm = ((dev > np.maximum(4 * mad, floor_)) | fb)
         badm[0] = False
         arr[badm] = med[badm]
         fixed += int(badm.sum())
     if fixed:
         log(f"  {fixed} jumpy motion values smoothed")
+    if images:
+        # photo-to-photo scale estimates are noisy and add up (the strip
+        # shrank); keep the scale constant, the metre scaling fixes it
+        LS[:] = 0
     for k in range(1, n_ids):
         S[k] = S[k - 1] * np.exp(LS[k])
         Y[k] = Y[k - 1] + S[k - 1] * Dy[k]
@@ -1069,7 +1445,15 @@ def run(args, log=print, progress=None):
     # ---------------- pass 3: render ----------------
     log("Pass 3/3: building the strip ...")
     band_h = args.band * H
-    keepw = args.width * W
+    crop = (args.crop if args.crop is not None
+            else 0.6 if images and line_kind == "white" else 1.0)
+    crop = float(np.clip(crop, 0.1, 1.0))
+    # --width (across) wins over --crop when given; else crop both ways
+    keepw = (args.width if args.width < 1.0 else crop) * W
+    if crop < 1:
+        log(f"  using the central {crop*100:.0f}% of each frame (less lens "
+            f"distortion at the joins)")
+    grown = 0
     # the cumulative scale can drift on long clips: keep it within reason
     Smed = np.median(S[use])
     Sc = np.clip(S, 0.6 * Smed, 1.6 * Smed)
@@ -1132,10 +1516,24 @@ def run(args, log=print, progress=None):
                       [0, sgn * s, (Y[k] - y_lo) - sgn * s * H / 2],
                       [0, 0, 1]])
         T = A @ Rm
-        half = band_h * s / 2
+        # the band must at least bridge the gap to the neighbouring frames
+        # (photos taken 1 s apart can be far apart)
+        i_ = np.searchsorted(use, k)
+        nb = [Y[use[j]] - Y[use[j - 1]] for j in (i_, i_ + 1)
+              if 0 < j < len(use)]
+        gap = max(nb, default=0)
+        half = max(band_h * s / 2, 0.75 * gap)
+        if crop < 1:
+            # central part only, unless the next photo is too far away to
+            # meet it: then just enough to close the gap
+            need = 0.55 * gap
+            if need > crop * H * s / 2:
+                grown += 1
+            half = min(half, max(crop * H * s / 2, need))
+        half = min(H * s / 2, half)
         first, last = k == use[0], k == use[-1]
-        lo = H * s / 2 if first else half
-        hi = H * s / 2 if last else half
+        lo = H * s / 2 * crop if first else half
+        hi = H * s / 2 * crop if last else half
         r0 = max(0, int(np.floor(Y[k] - y_lo - lo)))
         r1 = min(ch, int(np.ceil(Y[k] - y_lo + hi)) + 1)
         if r1 <= r0:
@@ -1189,10 +1587,19 @@ def run(args, log=print, progress=None):
 
     while base[0] < ch:
         flush(base[0] + B)
+    if grown:
+        log(f"  {grown} frames were too far apart for the central "
+            f"{crop*100:.0f}%: more of the frame used there (shoot more often "
+            f"or swim slower)")
     rr = np.where(filled)[0]
     cc = np.where(colmask)[0]
     strip = strip[rr[0]:rr[-1] + 1, cc[0]:cc[-1] + 1]
     line_x = int(cw / 2 - cc[0])
+    straighten = bool(args.straighten)   # off unless asked
+    if use_line and straighten:
+        strip = straighten_on_line(strip, line_x, line_kind,
+                                   W * np.median(S[use]) / 1.6, thr_line, log,
+                                   Y[use] - y_lo - rr[0])
 
     results = {"line_type": line_kind, "outputs": {}}
     horiz = cv2.rotate(strip, cv2.ROTATE_90_COUNTERCLOCKWISE)
@@ -1245,20 +1652,24 @@ def run(args, log=print, progress=None):
     elif use_line and not args.no_scale and line_kind == "white":
         widths = tape_width_profile(strip, line_x, ppm_guess, args.tape_width)
         r = metres_from_tape(widths, args.tape_width, strip.shape[0], ppm_guess,
-                             args.tape_start, args.tape_end, log, strip, line_x)
+                             args.tape_start, args.tape_end, log, strip, line_x,
+                             args.scale_smooth, args.scale_limit)
         if r is not None:
             pos, met, info, m_origin, m_sign = r
             ctrl = (pos, met)
             results.update(info)
-            if info.get("graduation_coverage", 0) >= 0.3:
+            if info.get("scale_source") == "tape readings":
+                scale_note = (f"scaled on tape readings {args.tape_start:g}-"
+                              f"{args.tape_end:g} m (even scale)")
+            elif info.get("graduation_coverage", 0) >= 0.3:
                 scale_note = "scaled on tape 1 cm graduations"
             else:
                 scale_note = f"scaled on tape width ({args.tape_width:g} mm)"
             if "tape_reading_correction" in info:
                 scale_note += (f" + tape readings {args.tape_start:g}-"
                                f"{args.tape_end:g} m")
-            elif "graduations" not in scale_note:
-                scale_note += ", approx. - check against tape numbers"
+            elif "readings" not in scale_note:
+                scale_note += ", approx. - enter the tape readings"
             with open(os.path.join(out, f"{name}_tape_width.csv"), "w",
                       newline="") as fh:
                 w_ = csv.writer(fh)
@@ -1274,7 +1685,8 @@ def run(args, log=print, progress=None):
     ppm_lab, m0_lab = None, 0.0
     if ctrl is not None:
         pos, met = ctrl
-        scaled, m0 = resample_strip(strip, line_x, pos, met, args.ppm)
+        scaled, m0 = resample_strip(strip, line_x, pos, met, args.ppm,
+                                    args.scale_smooth, args.scale_limit)
         sh = cv2.rotate(scaled, cv2.ROTATE_90_COUNTERCLOCKWISE)
         p_sc = os.path.join(out, f"{name}_strip_scaled.jpg")
         save_jpg(p_sc, sh, log)
@@ -1308,7 +1720,8 @@ def run(args, log=print, progress=None):
             "line_type": line_kind, "scale": scale_note,
             "settings": {k: getattr(args, k) for k in
                          ("start", "end", "step", "band", "width", "k1", "ppm",
-                          "max_width", "match_zone", "blend",
+                          "max_width", "match_zone", "blend", "crop", "straighten",
+                          "scale_smooth", "scale_limit",
                           "torch", "color", "tape_width", "tape_start",
                           "tape_end", "mark_spacing")},
             "results": {k: v for k, v in results.items() if k != "outputs"},
