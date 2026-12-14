@@ -225,19 +225,40 @@ def straighten_on_line(strip, line_x, kind, ppm_guess, min_contrast, log,
         # (the median over the rows it supplies), so noise cannot bend it
         centres = np.sort(np.asarray(centres, float))
         cuts = np.concatenate([[0], (centres[1:] + centres[:-1]) / 2, [L]])
-        seg = np.full(len(centres), np.nan)
+        # each photo is moved as a whole, but may be slightly turned: fit
+        # offset + tilt of the tape over the rows it supplies (robust), so
+        # noise cannot bend it and the tape ends meet at the joins
+        fits = [None] * len(centres)
         for j in range(len(centres)):
             r0, r1 = int(max(0, cuts[j])), int(min(L, cuts[j + 1]))
+            rr_ = np.arange(r0, r1)
             v = off[r0:r1]
-            if r1 > r0 and np.isfinite(v).mean() >= 0.3:
-                seg[j] = np.nanmedian(v)
-        if np.isfinite(seg).sum() == 0:
+            g = np.isfinite(v)
+            if r1 - r0 < 5 or g.mean() < 0.3:
+                continue
+            x_, y_ = rr_[g] - centres[j], v[g]
+            m_, b_ = 0.0, float(np.median(y_))
+            for _ in range(3):            # trimmed least squares
+                res = np.abs(y_ - (m_ * x_ + b_))
+                keep = res <= max(2.0, np.percentile(res, 70))
+                if keep.sum() < 5:
+                    break
+                m_, b_ = np.polyfit(x_[keep], y_[keep], 1)
+            m_ = float(np.clip(m_, -0.05, 0.05))   # at most ~3 degrees
+            fits[j] = (m_, b_)
+        if all(f_ is None for f_ in fits):
             log("  line not clear enough in any photo: not straightened")
             return strip
-        seg = interp_nans(seg)
+        known = [j for j, f_ in enumerate(fits) if f_ is not None]
         off = np.empty(L)
         for j in range(len(centres)):
-            off[int(max(0, cuts[j])):int(min(L, cuts[j + 1]))] = seg[j]
+            r0, r1 = int(max(0, cuts[j])), int(min(L, cuts[j + 1]))
+            if fits[j] is None:   # borrow the nearest photo's shift, no tilt
+                jn = min(known, key=lambda q: abs(q - j))
+                m_, b_ = 0.0, fits[jn][1]
+            else:
+                m_, b_ = fits[j]
+            off[r0:r1] = m_ * (np.arange(r0, r1) - centres[j]) + b_
         off = smooth(off, max(3, int(1.0 * cm)) | 1)  # 1 cm ramp at joins
     else:
         off = interp_nans(off)
@@ -1301,7 +1322,8 @@ def run(args, log=print, progress=None):
     crop = (args.crop if args.crop is not None
             else 0.6 if images and line_kind == "white" else 1.0)
     crop = float(np.clip(crop, 0.1, 1.0))
-    keepw = min(args.width, crop) * W
+    # --width (across) wins over --crop when given; else crop both ways
+    keepw = (args.width if args.width < 1.0 else crop) * W
     if crop < 1:
         log(f"  using the central {crop*100:.0f}% of each frame (less lens "
             f"distortion at the joins)")
