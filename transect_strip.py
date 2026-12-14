@@ -610,15 +610,20 @@ def resample_strip(strip, line_x, pos, met, ppm):
     u = (np.arange(out_w, dtype=np.float32) - half_w) / ppm
     # remap in pieces: OpenCV cannot remap images longer than 32767 px
     scaled = np.zeros((out_len, out_w, 3), np.uint8)
-    CH = 8000
-    for a in range(0, out_len, CH):
-        b = min(out_len, a + CH)
+    # pieces of at most 8000 output rows and 30000 source rows (close-up
+    # footage can have several raw rows per output row)
+    a = 0
+    while a < out_len:
+        b = min(out_len, a + 8000)
+        while b - a > 1 and src_rows[b - 1] - src_rows[a] > 30000:
+            b = a + max(1, (b - a) // 2)
         r0 = max(0, int(np.floor(src_rows[a:b].min())) - 2)
         r1 = min(strip.shape[0], int(np.ceil(src_rows[a:b].max())) + 3)
         mapx = (line_x + u[None, :] * local[a:b, None]).astype(np.float32)
         mapy = np.repeat((src_rows[a:b] - r0)[:, None], out_w, 1).astype(np.float32)
         scaled[a:b] = cv2.remap(strip[r0:r1], mapx, mapy, cv2.INTER_LINEAR,
                                 borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+        a = b
     del mapx, mapy
     cols = np.where(scaled.max(axis=(0, 2)) > 0)[0]
     scaled = scaled[:, cols[0]:cols[-1] + 1]
