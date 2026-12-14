@@ -71,6 +71,8 @@ def main():
     ap.add_argument("--torch", action="store_true")
     ap.add_argument("--length", type=float, default=7.0)
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--clutter", action="store_true",
+                    help="add pale branching coral (white strokes and blobs)")
     ap.add_argument("--rocks", action="store_true",
                     help="add dark rocks beside the line")
     a = ap.parse_args()
@@ -87,6 +89,23 @@ def main():
             x = int(x_of_y(y) + side * rng.uniform(0.006, 0.02) * PPM)
             cv2.circle(tex, (x, y), int(rng.uniform(0.01, 0.03) * PPM),
                        (25, 30, 30), -1, cv2.LINE_AA)
+    if a.clutter:
+        # pale branching coral: many short bright colourless strokes and
+        # blobs, some right next to the line (confuses a white-tape finder)
+        for _ in range(int(a.length * 120)):
+            y = int(rng.uniform(0, tex.shape[0]))
+            x = int(rng.uniform(0, tex.shape[1]))
+            if rng.random() < 0.3:
+                x = int(x_of_y(y) + rng.normal(0, 0.08) * PPM)
+            c = float(rng.uniform(200, 245))
+            col = (c, c + rng.uniform(-8, 8), c - rng.uniform(0, 12))
+            if rng.random() < 0.5:
+                L = rng.uniform(0.02, 0.12) * PPM
+                th = rng.uniform(-np.pi, np.pi)
+                p2 = (int(x + L * np.cos(th)), int(y + L * np.sin(th)))
+                cv2.line(tex, (x, y), p2, col, max(2, int(rng.uniform(0.004, 0.012) * PPM)), cv2.LINE_AA)
+            else:
+                cv2.circle(tex, (x, y), int(rng.uniform(0.005, 0.03) * PPM), col, -1, cv2.LINE_AA)
     marks = draw_line(tex, a.line, x_of_y)
 
     W, H = 1280, 720

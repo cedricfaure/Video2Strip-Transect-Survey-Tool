@@ -121,19 +121,41 @@ def line_score(img_small, kind):
         return a - cv2.blur(a, (31, 31))
     L = lab[:, :, 0]
     chroma = np.hypot(lab[:, :, 1] - 128, lab[:, :, 2] - 128)
-    s = (L - cv2.blur(L, (61, 61))) - 0.7 * np.maximum(
-        0, chroma - cv2.blur(chroma, (61, 61)))
-    return cv2.blur(s, (5, 1))  # favour the middle of a wide tape
+    w_ = L - 0.7 * np.maximum(0, chroma - cv2.blur(chroma, (61, 61)))
+    # a tape is long, thin and straight: average along the frame's height
+    # (the tape runs roughly top to bottom), then keep only what is
+    # brighter than BOTH sides a few px away. Pale coral patches, which are
+    # short or wide, score low.
+    wv = cv2.blur(w_, (1, 15))
+    best = None
+    for d in (3, 6, 10):
+        lft = np.roll(wv, d, axis=1)
+        rgt = np.roll(wv, -d, axis=1)
+        r = wv - np.maximum(lft, rgt)
+        best = r if best is None else np.maximum(best, r)
+    return cv2.blur(best, (3, 1))
 
 
-def detect_line(img_small, kind, min_contrast):
+def detect_line(img_small, kind, min_contrast, prior=None):
     """Find the line. Returns (x_at_centre_row, angle_rad, quality) in the
-    coordinates of img_small, or None. angle = atan(dx/dy)."""
+    coordinates of img_small, or None. angle = atan(dx/dy).
+    prior: (x_at_centre_row, angle) from a recent frame; the search is then
+    limited to a band around where the line should be."""
     h, w = img_small.shape[:2]
     a = line_score(img_small, kind)
     ys = np.arange(2, h - 2, 3)
-    xs = a[ys].argmax(1)
-    vals = a[ys, xs]
+    if prior is not None:
+        px = prior[0] + np.tan(prior[1]) * (ys - h / 2)
+        win = 0.12 * w
+        cols = np.arange(w)[None, :]
+        out = np.abs(cols - px[:, None]) > win
+        a = a[ys].copy()
+        a[out] = -1e9
+        xs = a.argmax(1)
+        vals = a[np.arange(len(ys)), xs]
+    else:
+        xs = a[ys].argmax(1)
+        vals = a[ys, xs]
     keep = vals > min_contrast
     ys, xs = ys[keep], xs[keep]
     if len(ys) < 20:
@@ -340,12 +362,45 @@ def find_marks(strip, line_x, ppm_guess, max_cand=80):
     cand.sort()
     ys = np.array([c[0] for c in cand], float)
     ss = np.array([c[1] for c in cand], float)
-    N = len(cand)
-    TAU, MISS, LAM = 3.0, 3.0, 12.5
+    # pass 1, strict: a reliable chain that tells the usual metre spacing
+    chain = _mark_chain(ys, ss, ppm_guess, 3.0, 3.0, 12.5, None)
+    if len(chain) >= 3:
+        u = np.array([c[1] for c in chain], float)
+        y_ = ys[[c[0] for c in chain]]
+        sp_ = np.diff(y_) / np.diff(u)
+        mid_ = (y_[1:] + y_[:-1]) / 2
+        sp_ = median_filter1d(sp_, 3)
+
+        def p_ref(y):  # usual spacing near row y (spacing drifts with height)
+            return float(np.interp(y, mid_, sp_))
+        # pass 2, lenient on spacing changes and missed marks, but held
+        # near the local spacing so dense dark spots cannot form a chain
+        # (only candidates of strength 3+, so a faint dark spot cannot stand
+        # in for a missed mark)
+        keep = np.where(ss >= 3.0)[0]
+        ch2 = _mark_chain(ys[keep], ss[keep], ppm_guess, 2.5, 1.5, 6.0, p_ref)
+        chain = [(int(keep[i]), un) for i, un in ch2]
+    return [(int(ys[i]), float(ss[i]), int(un)) for i, un in chain]
+
+
+def _mark_chain(ys, ss, ppm_guess, TAU, MISS, LAM, p_ref, LAM_REF=4.0):
+    """Best chain of candidate marks (dynamic programming).
+    TAU: strength a mark needs to be worth adding; MISS: cost of bridging a
+    missed mark; LAM: cost of a change of spacing between neighbours (log
+    ratio squared); p_ref/LAM_REF: optional pull towards a usual spacing.
+    Returns [(candidate index, metre index)]."""
+    N = len(ys)
     pmin, pmax = 0.3 * ppm_guess, 3.0 * ppm_guess
-    # state (i, j, n): last two marks i < j, n metres between them
-    best = {}
-    back = {}
+
+    def ref_cost(p, y):
+        if not p_ref:
+            return 0.0
+        r = p / p_ref(y)
+        if r < 0.5 or r > 2.0:
+            return np.inf
+        return LAM_REF * np.log(r) ** 2
+
+    best, back = {}, {}
     ending = [[] for _ in range(N)]  # states whose last mark is i
     for j in range(N):
         for i in range(j):
@@ -354,30 +409,32 @@ def find_marks(strip, line_x, ppm_guess, max_cand=80):
                 p = g / n
                 if p < pmin or p > pmax:
                     continue
-                v0 = ss[i] + ss[j] - 2 * TAU - MISS * (n - 1)
-                bv, bk = v0, None
-                for (h, i2, n2) in ending[i]:
-                    val = best[(h, i2, n2)]
+                rc = ref_cost(p, (ys[i] + ys[j]) / 2)
+                if not np.isfinite(rc):
+                    continue
+                bv = ss[i] + ss[j] - 2 * TAU - MISS * (n - 1) - rc
+                bk = None
+                for st in ending[i]:
+                    h, _, n2 = st
                     p2 = (ys[i] - ys[h]) / n2
-                    v1 = (val + ss[j] - TAU - MISS * (n - 1)
+                    v1 = (best[st] + ss[j] - TAU - MISS * (n - 1) - rc
                           - LAM * np.log(p / p2) ** 2)
                     if v1 > bv:
-                        bv, bk = v1, (h, i2, n2)
+                        bv, bk = v1, st
                 best[(i, j, n)] = bv
                 back[(i, j, n)] = bk
                 ending[j].append((i, j, n))
     if not best:
         return []
     key = max(best, key=best.get)
-    chain = []
+    states = []
     while key is not None:
-        chain.append(key)
+        states.append(key)
         key = back[key]
-    chain.reverse()
-    idx = [chain[0][0]] + [c[1] for c in chain]
-    ns = [0] + [c[2] for c in chain]
-    units = np.cumsum(ns)
-    return [(int(ys[i]), float(ss[i]), int(u)) for i, u in zip(idx, units)]
+    states.reverse()
+    idx = [states[0][0]] + [st[1] for st in states]
+    units = np.cumsum([0] + [st[2] for st in states])
+    return list(zip(idx, units.tolist()))
 
 
 def metres_from_marks(marks, L, spacing):
@@ -575,15 +632,20 @@ def resample_strip(strip, line_x, pos, met, ppm):
     u = (np.arange(out_w, dtype=np.float32) - half_w) / ppm
     # remap in pieces: OpenCV cannot remap images longer than 32767 px
     scaled = np.zeros((out_len, out_w, 3), np.uint8)
-    CH = 8000
-    for a in range(0, out_len, CH):
-        b = min(out_len, a + CH)
+    # pieces of at most 8000 output rows and 30000 source rows (close-up
+    # footage can have several raw rows per output row)
+    a = 0
+    while a < out_len:
+        b = min(out_len, a + 8000)
+        while b - a > 1 and src_rows[b - 1] - src_rows[a] > 30000:
+            b = a + max(1, (b - a) // 2)
         r0 = max(0, int(np.floor(src_rows[a:b].min())) - 2)
         r1 = min(strip.shape[0], int(np.ceil(src_rows[a:b].max())) + 3)
         mapx = (line_x + u[None, :] * local[a:b, None]).astype(np.float32)
         mapy = np.repeat((src_rows[a:b] - r0)[:, None], out_w, 1).astype(np.float32)
         scaled[a:b] = cv2.remap(strip[r0:r1], mapx, mapy, cv2.INTER_LINEAR,
                                 borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+        a = b
     del mapx, mapy
     cols = np.where(scaled.max(axis=(0, 2)) > 0)[0]
     scaled = scaled[:, cols[0]:cols[-1] + 1]
@@ -864,9 +926,19 @@ def run(args, log=print, progress=None):
     # ---------------- pass 1: line detection ----------------
     log("Pass 1/3: finding the line in each frame ...")
     ids, xcs, angs = [], [], []
+    last, since = None, 99   # follow the line from frame to frame
     for idx, fr in read_frames():
         small = cv2.resize(fr, (ws, hs), interpolation=cv2.INTER_AREA)
-        r = None if args.no_line else detect_line(small, line_kind, thr_line)
+        r = None
+        if not args.no_line:
+            if line_kind == "white" and last is not None and since <= 15:
+                r = detect_line(small, line_kind, thr_line, prior=last)
+            else:
+                r = detect_line(small, line_kind, thr_line)
+            if r is not None:
+                last, since = (r[0], r[1]), 0
+            else:
+                since += 1
         ids.append(idx)
         if r is None:
             xcs.append(np.nan)
@@ -1161,6 +1233,11 @@ def run(args, log=print, progress=None):
                 log("  WARNING: uneven mark spacing (a mark may be missed or a "
                     "false one found); check the marks CSV and preview.")
             ctrl = metres_from_marks(marks, strip.shape[0], args.mark_spacing)
+            for side, extra in (("start", ys_m[0] / gaps[0]),
+                                ("end", (strip.shape[0] - ys_m[-1]) / gaps[-1])):
+                if extra > 1.3:
+                    log(f"  WARNING: no mark found in the {extra:.1f} m at the "
+                        f"{side}: the scale there is extrapolated")
             scale_note = f"scaled on black marks every {args.mark_spacing:g} m"
             results["marks"] = len(ys_m)
         else:
