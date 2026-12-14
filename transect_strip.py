@@ -121,19 +121,41 @@ def line_score(img_small, kind):
         return a - cv2.blur(a, (31, 31))
     L = lab[:, :, 0]
     chroma = np.hypot(lab[:, :, 1] - 128, lab[:, :, 2] - 128)
-    s = (L - cv2.blur(L, (61, 61))) - 0.7 * np.maximum(
-        0, chroma - cv2.blur(chroma, (61, 61)))
-    return cv2.blur(s, (5, 1))  # favour the middle of a wide tape
+    w_ = L - 0.7 * np.maximum(0, chroma - cv2.blur(chroma, (61, 61)))
+    # a tape is long, thin and straight: average along the frame's height
+    # (the tape runs roughly top to bottom), then keep only what is
+    # brighter than BOTH sides a few px away. Pale coral patches, which are
+    # short or wide, score low.
+    wv = cv2.blur(w_, (1, 15))
+    best = None
+    for d in (3, 6, 10):
+        lft = np.roll(wv, d, axis=1)
+        rgt = np.roll(wv, -d, axis=1)
+        r = wv - np.maximum(lft, rgt)
+        best = r if best is None else np.maximum(best, r)
+    return cv2.blur(best, (3, 1))
 
 
-def detect_line(img_small, kind, min_contrast):
+def detect_line(img_small, kind, min_contrast, prior=None):
     """Find the line. Returns (x_at_centre_row, angle_rad, quality) in the
-    coordinates of img_small, or None. angle = atan(dx/dy)."""
+    coordinates of img_small, or None. angle = atan(dx/dy).
+    prior: (x_at_centre_row, angle) from a recent frame; the search is then
+    limited to a band around where the line should be."""
     h, w = img_small.shape[:2]
     a = line_score(img_small, kind)
     ys = np.arange(2, h - 2, 3)
-    xs = a[ys].argmax(1)
-    vals = a[ys, xs]
+    if prior is not None:
+        px = prior[0] + np.tan(prior[1]) * (ys - h / 2)
+        win = 0.12 * w
+        cols = np.arange(w)[None, :]
+        out = np.abs(cols - px[:, None]) > win
+        a = a[ys].copy()
+        a[out] = -1e9
+        xs = a.argmax(1)
+        vals = a[np.arange(len(ys)), xs]
+    else:
+        xs = a[ys].argmax(1)
+        vals = a[ys, xs]
     keep = vals > min_contrast
     ys, xs = ys[keep], xs[keep]
     if len(ys) < 20:
@@ -904,9 +926,19 @@ def run(args, log=print, progress=None):
     # ---------------- pass 1: line detection ----------------
     log("Pass 1/3: finding the line in each frame ...")
     ids, xcs, angs = [], [], []
+    last, since = None, 99   # follow the line from frame to frame
     for idx, fr in read_frames():
         small = cv2.resize(fr, (ws, hs), interpolation=cv2.INTER_AREA)
-        r = None if args.no_line else detect_line(small, line_kind, thr_line)
+        r = None
+        if not args.no_line:
+            if line_kind == "white" and last is not None and since <= 15:
+                r = detect_line(small, line_kind, thr_line, prior=last)
+            else:
+                r = detect_line(small, line_kind, thr_line)
+            if r is not None:
+                last, since = (r[0], r[1]), 0
+            else:
+                since += 1
         ids.append(idx)
         if r is None:
             xcs.append(np.nan)
