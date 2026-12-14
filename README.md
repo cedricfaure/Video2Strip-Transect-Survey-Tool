@@ -139,8 +139,12 @@ swim slower, or take more photos per second, if the strip shows gaps or jumps.
 With photos, the line is followed from photo to photo, and only failed matches
 are repaired (big, uneven steps between photos are normal). Only the central 60% of each
 photo is used (`--crop`), and the scale changes only gently along the strip
-(the total length is kept). Check `--tape-width`: measure your tape, the
-first scale guess depends on it.
+(the total length is kept). For a white tape, enter the tape
+readings at the start and end (`--tape-start 15 --tape-end 0`, or the two
+fields in the window): the scale then comes only from them, even along the
+strip, with the readings placed where the tape starts and ends in the strip.
+Without readings the scale from the 1 cm marks or tape width is only
+approximate (the tape twists, and the marks can be misread).
 
 ### Drag and drop (Windows)
 

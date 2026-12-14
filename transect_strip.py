@@ -677,7 +677,9 @@ def tape_tick_ppm(strip, line_x, ppm_width):
         spec = np.abs(np.fft.rfft(seg * hann, nfft))
         f = np.fft.rfftfreq(nfft)            # cycles per px
         exp_period = np.nanmedian(ppm_width[a:a + win]) / 100.0   # px per cm
-        band = (f > 1 / (exp_period * 1.5)) & (f < 1 / (exp_period / 1.5))
+        # search close to the period the tape width predicts: a wider search
+        # locks onto 5 cm / 10 cm marks or digits on real tapes
+        band = (f > 1 / (exp_period * 1.2)) & (f < 1 / (exp_period / 1.2))
         if band.sum() < 3:
             continue
         idx = np.where(band)[0]
@@ -706,11 +708,59 @@ def tape_tick_ppm(strip, line_x, ppm_width):
     return out, min(1.0, cover)
 
 
+def tape_ends(widths, ppm_guess):
+    """First and last raw-strip rows where the tape is clearly present
+    (found on most rows over ~5 cm). None if not found."""
+    ok = np.isfinite(widths).astype(float)
+    win = max(5, int(0.05 * ppm_guess))
+    dens = smooth(ok, win)
+    on = np.where(dens > 0.6)[0]
+    if len(on) == 0:
+        return None
+    return int(on[0]), int(on[-1])
+
+
+def metres_from_readings(widths, L, ppm_guess, tape_start, tape_end, log):
+    """Even scale set only by the two tape readings (the tape twists, so its
+    apparent width is no reference; the diver's height changes slowly).
+    The readings are placed where the tape starts and ends in the strip,
+    e.g. at the spool and at the tape's end, when these are found."""
+    ends = tape_ends(widths, ppm_guess)
+    margin = 0.02 * L
+    r0, r1 = 0.0, L - 1.0
+    where = "the strip ends"
+    if ends is not None:
+        a, b = ends
+        # use a detected end only if the tape clearly stops inside the strip
+        if a > margin:
+            r0 = float(a)
+        if b < L - 1 - margin:
+            r1 = float(b)
+        if r0 > 0 or r1 < L - 1:
+            where = ("where the tape starts/ends in the strip "
+                     f"(rows {r0:.0f} and {r1:.0f} of {L})")
+    true_len = abs(tape_end - tape_start)
+    ppm = (r1 - r0) / true_len                    # raw px per metre
+    pos = np.arange(L, dtype=float)
+    met = (pos - r0) / ppm                         # metres from tape_start
+    log(f"  scale from the tape readings only ({tape_start:g} -> "
+        f"{tape_end:g} m, placed at {where}): even scale, "
+        f"{ppm:.0f} raw px per metre")
+    info = {"scale_source": "tape readings",
+            "reading_rows": [round(r0), round(r1)],
+            "length_scaled_m": round(float(met[-1] - met[0]), 2)}
+    sign = -1.0 if tape_end < tape_start else 1.0
+    return pos, met, info, float(tape_start), sign
+
+
 def metres_from_tape(widths, tape_mm, L, ppm_guess, tape_start, tape_end, log,
                      strip=None, line_x=None, smooth_m=2.0, limit=0.25):
     """Raw-strip row -> metres for a white tape. Uses the 1 cm graduations
     where they are readable, else the apparent tape width.
     Returns (pos, met, info, origin, sign) or None."""
+    if tape_start is not None and tape_end is not None and tape_start != tape_end:
+        return metres_from_readings(widths, L, ppm_guess, tape_start,
+                                    tape_end, log)
     ok = np.isfinite(widths)
     if ok.mean() < 0.3:
         log(f"  tape width measured on only {ok.mean()*100:.0f}% of the strip")
@@ -742,21 +792,27 @@ def metres_from_tape(widths, tape_mm, L, ppm_guess, tape_start, tape_end, log,
             agree = good.copy()
             agree[good] = np.abs(np.log(tick[good] / (r0 * ref[good]))) < np.log(1.15)
             n_off = int(good.sum() - agree.sum())
-            if agree.sum() < 0.1 * len(agree):
-                log("  1 cm graduations disagree with the tape width almost "
-                    "everywhere (misread ticks, or wrong --tape-width): scale "
-                    "from the tape width")
+            ratio_all = float(np.median(tick[good] / ref[good]))
+            if agree.sum() < 0.1 * len(agree) or abs(np.log(ratio_all)) > np.log(1.1):
+                log(f"  1 cm graduations disagree with the tape width "
+                    f"(x{ratio_all:.2f} on average: misread ticks, or wrong "
+                    f"--tape-width): scale from the tape width only")
                 info["graduation_coverage"] = 0.0
             else:
                 good = agree
                 ratio = np.median(tick[good] / ppm_local[good])
-                # rejected stretches: bridge from the good readings either
-                # side (the height changes slowly); width scale beyond them
-                gi = np.where(good)[0]
+                # rejected stretches: short ones bridged from the good
+                # readings either side, long ones from the tape width
                 rows_ = np.arange(len(good))
                 fused = ppm_local * ratio
-                inside = (rows_ >= gi[0]) & (rows_ <= gi[-1])
-                fused[inside] = np.interp(rows_[inside], gi, tick[gi])
+                gi = np.where(good)[0]
+                fused[gi] = tick[gi]
+                gaps = np.diff(gi)
+                for g0, gl in zip(gi[:-1][gaps > 1], gaps[gaps > 1]):
+                    if gl < 0.5 * med:
+                        a_, b_ = g0, g0 + gl
+                        fused[a_:b_ + 1] = np.interp(rows_[a_:b_ + 1], [a_, b_],
+                                                     [tick[a_], tick[b_]])
                 ppm_local = smooth(fused, win)
                 info["graduation_coverage"] = round(float(good.mean()), 2)
                 log(f"  1 cm graduations used on {good.mean()*100:.0f}% of "
@@ -1566,15 +1622,18 @@ def run(args, log=print, progress=None):
             pos, met, info, m_origin, m_sign = r
             ctrl = (pos, met)
             results.update(info)
-            if info.get("graduation_coverage", 0) >= 0.3:
+            if info.get("scale_source") == "tape readings":
+                scale_note = (f"scaled on tape readings {args.tape_start:g}-"
+                              f"{args.tape_end:g} m (even scale)")
+            elif info.get("graduation_coverage", 0) >= 0.3:
                 scale_note = "scaled on tape 1 cm graduations"
             else:
                 scale_note = f"scaled on tape width ({args.tape_width:g} mm)"
             if "tape_reading_correction" in info:
                 scale_note += (f" + tape readings {args.tape_start:g}-"
                                f"{args.tape_end:g} m")
-            elif "graduations" not in scale_note:
-                scale_note += ", approx. - check against tape numbers"
+            elif "readings" not in scale_note:
+                scale_note += ", approx. - enter the tape readings"
             with open(os.path.join(out, f"{name}_tape_width.csv"), "w",
                       newline="") as fh:
                 w_ = csv.writer(fh)
