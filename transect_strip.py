@@ -18,8 +18,9 @@ Method (automates the manual "central band" collage):
      neighbouring bands smoothly.
   6. Scale the strip to a fixed number of pixels per metre:
        orange line: stretch each segment between black marks to 1 m;
-       white tape:  use the apparent tape width as a ruler, optionally
-                    corrected with the tape readings at start and end.
+       white tape:  even scale from the tape readings at start and end;
+                    without them, the 1 cm graduations (sliding FFT) or
+                    the apparent tape width, kept within gentle limits.
   7. Add a header with the dive information (site, depth, date...) and a
      metre scale on labelled copies of the outputs.
 
