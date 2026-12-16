@@ -120,14 +120,14 @@ speed and altitude over a 3-D surface.
 | **Line rigging** | Anchor both ends; add weights every 2 to 3 m | A light line drifts in surge and bends the strip |
 | **Swim** | Line near the frame centre, roughly parallel to one frame side; steady speed, about 90 s per 15 m; **constant height**; no pitch or roll | The strip is built from the frame centre; speed changes are corrected, but tilt and height changes add error |
 | **Height** | Swim higher over high-relief reef (about 2 m above 40 cm colonies rather than 1 m) | Parallax grows with relief divided by camera altitude |
-| **Lighting** | Natural light at shallow depth; below about 10 m, two video lights angled in, kept in a fixed position relative to the camera | The flat-field correction assumes the light pattern stays fixed in the frame |
+| **Lighting** | Natural light at shallow depth; below about 20 m, wide-angle video lights angled in, kept in a fixed position relative to the camera | The flat-field correction assumes the light pattern stays fixed in the frame |
 | **Records** | Start and stop recording over the line; keep the reel and the end loop in the first and last frames; write down the tape readings at both ends, site, transect, depth and surveyor | The readings set the scale for a white tape; dive details go into the labelled strip and the JSON record |
 
 A planned **survey rig** (rigid 25 mm PVC frame, centred flat GoPro mount, bubble
 level, soft-tipped feeler rod touching the bottom, two lights, foam float for
 neutral trim) should hold verticality and altitude. That would reduce parallax
 and keep the scale steadier. In the pool test, a tape measure was too flexible as
-a standoff.
+a standoff. Note this is optional - Tests were performed without a rig.
 
 ## Processing pipeline in detail
 
@@ -469,7 +469,8 @@ wobble, an altitude step, optional torch and colour cast), strip length came out
 within 0.3% of the true 7.36 m, for the orange line (also with dark distractor
 rocks) and for the white tape read from its graduations.
 
-**Recommendation from the tests:** video, not burst photos; the orange line with
+**Recommendation from the tests:** 2 passes : 1 for video, second for burst photos; use Video to generate a mosaic strip
+and photo burst - 1m interval or 1s frequency as back up or to upload to ReefCloud. Use the orange line with
 wide black bands rather than the white tape; a rig that holds altitude and
 verticality; and paired transects against the slate method before adoption.
 
@@ -645,7 +646,7 @@ The pool test and the sea tests at Jemeluk Bay and Sidem took place during
 that stay.
 
 Many thanks to **Regan Holub** and **Gopaal G Jeyaram** for their support,
-their assistance in and out of the water, and their expert training.
+their assistance in and out of the water, and their expert training and patience.
 
 ## References
 
